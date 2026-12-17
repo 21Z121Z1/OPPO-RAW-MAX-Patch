@@ -1,6 +1,6 @@
 # OPPO RAW Max 网格状噪点降噪工具
 
-针对 **OPPO 大师模式 50MP RAW Max** 照片中的水平砖块状 / 网格状合成噪点，本项目分析了其数学成因，并提供单文件、仅依赖 `numpy` 的降噪脚本 `rawmax_inverse.py`。
+针对 **OPPO 大师模式 50MP RAW Max** 照片中的水平砖块状 / 网格状合成噪点，本项目分析了其数学成因，并提供单文件降噪脚本 `rawmax_inverse.py`。
 
 目前覆盖 **Find X7 Ultra、Find X8 Ultra、Find X9、Find X9 Ultra** 四代共 15 颗镜头与全部 4 种 Bayer 排列，也支持通过单帧自动拟合适配其他 OPPO RAW Max 机型。输出 DNG 保留全部原始元数据，并在 `DNGPrivateData` 中写入像素级恢复数据，支持无损还原原始 16 位 Bayer 像素。
 
@@ -94,11 +94,14 @@ RAW Max 在写出 16 位 Bayer DNG 前，会在连续浮点 RGB 信号上叠加�
 
 ## 3. 快速使用
 
-需要 Python 3.9+ 和 `numpy`：
+需要 Python 3.9+。推荐安装 `numpy` 和 `rawpy`（用于 DNG 解码）：
 
 ```bash
-pip install numpy
+python3 -m pip install -r requirements.txt
+# 或直接安装：python3 -m pip install numpy rawpy
 ```
+
+解码器按 `rawpy` → `tifffile` → LibRaw 的 `unprocessed_raw` 顺序尝试。后两者为可选回退路径；如需通过 `tifffile` 解码压缩 DNG，通常还需安装 `imagecodecs`，例如 `python3 -m pip install tifffile imagecodecs`。
 
 ```bash
 # 单张处理（默认输出到原目录或 -o 指定目录，后缀为 _inverse.dng）
