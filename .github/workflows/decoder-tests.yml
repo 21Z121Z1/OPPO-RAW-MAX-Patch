@@ -16,19 +16,27 @@ jobs:
         python: ['3.9', '3.12']
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          # Fetch the advertised branch or PR merge ref, not a bare object ID.
-          ref: ${{ github.ref }}
-          persist-credentials: false
-      - name: Verify exact event commit
+      - name: Fetch exact event commit
         shell: bash
         run: |
+          set -euo pipefail
+          # GitHub repositories can use SHA-256; a SHA-1 checkout cannot fetch them.
+          case "${#GITHUB_SHA}" in
+            40) format=sha1 ;;
+            64) format=sha256 ;;
+            *) echo "::error::Unsupported Git object ID length"; exit 1 ;;
+          esac
+          git --version
+          git init --object-format="$format" .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -c protocol.version=2 fetch --no-tags --depth=1 origin "$GITHUB_REF"
+          git checkout --detach FETCH_HEAD
           actual="$(git rev-parse HEAD)"
           if [ "$actual" != "$GITHUB_SHA" ]; then
             echo "::error::Expected $GITHUB_SHA, checked out $actual"
             exit 1
           fi
+          echo "Verified $format commit $actual"
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
