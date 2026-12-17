@@ -17,6 +17,18 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Fetch the advertised branch or PR merge ref, not a bare object ID.
+          ref: ${{ github.ref }}
+          persist-credentials: false
+      - name: Verify exact event commit
+        shell: bash
+        run: |
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "$GITHUB_SHA" ]; then
+            echo "::error::Expected $GITHUB_SHA, checked out $actual"
+            exit 1
+          fi
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
