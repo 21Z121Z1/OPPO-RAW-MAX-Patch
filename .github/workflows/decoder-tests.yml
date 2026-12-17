@@ -2,7 +2,15 @@ name: Decoder regression tests
 
 on:
   push:
+    branches: [main]
   pull_request:
+    branches: [main]
+  # Opt in to the full matrix (including scarce macOS runners).
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -12,7 +20,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Linux and Windows gate every PR; macOS is an explicit release/compatibility check.
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest","windows-latest","macos-latest"]' || '["ubuntu-latest","windows-latest"]') }}
         python: ['3.9', '3.12']
         exclude:
           - os: ubuntu-latest
@@ -22,6 +31,7 @@ jobs:
           - os: ubuntu-24.04
             python: '3.9'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
       - name: Fetch exact event commit
         shell: bash
