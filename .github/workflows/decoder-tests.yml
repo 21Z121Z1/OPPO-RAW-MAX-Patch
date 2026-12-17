@@ -14,6 +14,13 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python: ['3.9', '3.12']
+        exclude:
+          - os: ubuntu-latest
+            python: '3.9'
+        include:
+          # Python 3.9 predates the Ubuntu 26.04 runner image.
+          - os: ubuntu-24.04
+            python: '3.9'
     runs-on: ${{ matrix.os }}
     steps:
       - name: Fetch exact event commit
