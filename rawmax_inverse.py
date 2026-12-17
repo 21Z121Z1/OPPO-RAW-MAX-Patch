@@ -178,14 +178,18 @@ def _is_find_x9_ultra(path: Path):
 
 
 def decode_dng_raw(path: Path, expected_w: int, expected_h: int) -> np.ndarray:
+    errors = []
     try:
         import rawpy
         with rawpy.imread(str(path)) as raw:
             arr = np.array(raw.raw_image, dtype=np.uint16, order="C", copy=True)
         if arr.shape == (expected_h, expected_w):
             return arr
-    except ImportError:
-        pass
+        errors.append(f"rawpy: 像素尺寸 {arr.shape} 与预期 {(expected_h, expected_w)} 不符")
+    except MemoryError:
+        raise
+    except Exception as exc:
+        errors.append(f"rawpy: {type(exc).__name__}: {exc}")
 
     try:
         import tifffile
@@ -194,7 +198,7 @@ def decode_dng_raw(path: Path, expected_w: int, expected_h: int) -> np.ndarray:
             for p in tif.pages:
                 pages.append(p)
                 if getattr(p, "subifds", None):
-                    pages.extend(p.subifds)
+                    pages.extend(p.pages)
             for p in pages:
                 tags = p.tags
                 if 0x828E not in tags:
@@ -207,38 +211,49 @@ def decode_dng_raw(path: Path, expected_w: int, expected_h: int) -> np.ndarray:
                     arr = p.asarray()
                     if arr.ndim == 2 and arr.shape == (expected_h, expected_w):
                         return np.ascontiguousarray(arr, dtype=np.uint16)
-    except Exception:
-        pass
+        errors.append("tifffile: 找不到匹配的 Bayer RAW 页面")
+    except MemoryError:
+        raise
+    except Exception as exc:
+        errors.append(f"tifffile: {type(exc).__name__}: {exc}")
 
     unproc = shutil.which("unprocessed_raw") or ("/opt/homebrew/bin/unprocessed_raw" if os.path.exists("/opt/homebrew/bin/unprocessed_raw") else None)
     if unproc:
-        with tempfile.TemporaryDirectory() as td:
-            src_link = os.path.join(td, "in.dng")
-            os.symlink(os.path.abspath(path), src_link)
-            subprocess.run([unproc, "-T", src_link], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            tiff_path = Path(src_link + ".tiff")
-            raw_bytes = expected_w * expected_h * 2
-            with tiff_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as tbuf:
-                tendian, _, tents, _ = _tiff_root(tbuf)
-                ttags = {t: (k, n, v) for t, k, n, v in tents}
-                offs = _read_u32_array(tbuf, tendian, *ttags[0x0111])
-                cnts = _read_u32_array(tbuf, tendian, *ttags[0x0117])
-                if len(offs) != len(cnts):
-                    raise ValueError("unprocessed_raw 输出的 TIFF 条带元数据异常")
-                chunks = []
-                for o, bc in zip(offs, cnts):
-                    if o < 8 or o + bc > len(tbuf):
-                        raise ValueError("unprocessed_raw 输出的 TIFF 条带偏移越界")
-                    chunks.append(bytes(tbuf[o:o + bc]))
-                raw_buf = b"".join(chunks)
-                if len(raw_buf) != raw_bytes:
-                    raise ValueError("unprocessed_raw 输出的像素字节数与尺寸不符")
-                arr = np.frombuffer(raw_buf, dtype=tendian + "u2").reshape(expected_h, expected_w).astype(np.uint16, copy=True)
-            return arr
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                src_link = os.path.join(td, "in.dng")
+                os.symlink(os.path.abspath(path), src_link)
+                subprocess.run([unproc, "-T", src_link], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                tiff_path = Path(src_link + ".tiff")
+                raw_bytes = expected_w * expected_h * 2
+                with tiff_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as tbuf:
+                    tendian, _, tents, _ = _tiff_root(tbuf)
+                    ttags = {t: (k, n, v) for t, k, n, v in tents}
+                    offs = _read_u32_array(tbuf, tendian, *ttags[0x0111])
+                    cnts = _read_u32_array(tbuf, tendian, *ttags[0x0117])
+                    if len(offs) != len(cnts):
+                        raise ValueError("unprocessed_raw 输出的 TIFF 条带元数据异常")
+                    chunks = []
+                    for o, bc in zip(offs, cnts):
+                        if o < 8 or o + bc > len(tbuf):
+                            raise ValueError("unprocessed_raw 输出的 TIFF 条带偏移越界")
+                        chunks.append(bytes(tbuf[o:o + bc]))
+                    raw_buf = b"".join(chunks)
+                    if len(raw_buf) != raw_bytes:
+                        raise ValueError("unprocessed_raw 输出的像素字节数与尺寸不符")
+                    arr = np.frombuffer(raw_buf, dtype=tendian + "u2").reshape(expected_h, expected_w).astype(np.uint16, copy=True)
+                return arr
+        except MemoryError:
+            raise
+        except Exception as exc:
+            errors.append(f"unprocessed_raw: {type(exc).__name__}: {exc}")
+    else:
+        errors.append("unprocessed_raw: 未安装或不在 PATH 中")
 
     raise RuntimeError(
-        "无法解码 DNG，可尝试安装 rawpy：\n"
-        "  python3 -m pip install numpy rawpy"
+        "无法解码 DNG。请确认文件有效且已安装推荐依赖：\n"
+        "  python3 -m pip install numpy rawpy\n"
+        "解码器诊断：\n  " + "\n  ".join(errors)
     )
 
 
