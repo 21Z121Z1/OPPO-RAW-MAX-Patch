@@ -1,8 +1,8 @@
-# OPPO RAW Max 网格状噪点降噪工具
+# OPPO HybridRaw 网格状噪点降噪工具
 
-针对 **OPPO 大师模式 50MP / 12MP RAW Max** 照片中的水平砖块状 / 网格状合成噪点，本项目分析了其数学成因，并提供单文件降噪脚本 `rawmax_inverse.py`。
+针对 **OPPO 相机 HybridRaw 管线**在输出 **50MP RAW Max** 与 **12MP RAW** 时叠加的水平砖块状 / 网格状合成噪点，本项目分析了其数学成因，并提供单文件降噪脚本 `rawmax_inverse.py`。
 
-目前覆盖 **Find X7 Ultra、Find X8 Ultra、Find X9、Find X9 Ultra** 四代共 15 颗镜头与全部 4 种 Bayer 排列，并新增 `4096 × 3072` 的 12MP 画幅支持；也支持通过单帧自动拟合适配其他 OPPO RAW Max 机型。输出 DNG 保留全部原始元数据，并在 `DNGPrivateData` 中写入像素级恢复数据，支持无损还原原始 16 位 Bayer 像素。
+目前覆盖 **Find X7 Ultra、Find X8 Ultra、Find X9、Find X9 Ultra** 四代共 15 颗镜头与全部 4 种 Bayer 排列，**支持大师模式所有画幅**（4:3、1:1、16:9、XPAN 65:24、全屏）以及 `4096 × 3072` 的 12MP RAW；也支持通过单帧自动拟合适配其他采用 HybridRaw 管线的 OPPO 机型。输出 DNG 保留全部原始元数据，并在 `DNGPrivateData` 中写入像素级恢复数据，支持无损还原原始 16 位 Bayer 像素。
 
 ---
 
@@ -30,7 +30,7 @@
 
 ## 1. 问题成因
 
-RAW Max 在写出 16 位 Bayer DNG 前，会在连续浮点 RGB 信号上叠加一层伪随机高斯颗粒，再按 Bayer 排列采样并向零截断写入 `uint16`：
+`HybridRaw` 管线（`libOPAlgoCamHybridRaw.so` 内的 `ProProcCl::process → PostGenBayyer::generateBayyer → proproc_post_gen_bayyer_u16`）在写出 16 位 Bayer DNG 前，会在可选加噪阶段（`noiseFlag == 1`）在连续浮点 RGB 信号上叠加一层伪随机高斯颗粒，再按 Bayer 排列采样并向零截断写入 `uint16`：
 
 - Find X8 Ultra、Find X9 和 Find X9 Ultra 使用 `idx = float32(y * width + x) + shift` 与两次取小数 `u = clamp(fract(100 * fract(10000 * sin(x))), 0.01, 1.0)`；Find X7 Ultra 使用单次取小数 `u = clamp(fract(1000000 * sin(x)), 0.01, 1.0)`（坐标规则见 1.3）。各自经 Box-Muller 变换生成三路高斯场 `(z_R, z_G, z_B)`。
 - 按三通道幅度 `A_c = sqrt(shot_c * C_c / 256 + read_c)` 叠加 `delta = (z_R A_R + z_G A_G + z_B A_B) / 3`，截断至 `[0, 65535]` 后取整。
@@ -44,7 +44,7 @@ RAW Max 在写出 16 位 Bayer DNG 前，会在连续浮点 RGB 信号上叠加�
 - `>= 2^24`（约 `y >= 2048`）：**`ULP = 2.0`**，相邻 2 像素共享同一随机数；
 - `>= 2^25`（约 `y >= 4096`）：**`ULP = 4.0`**，连续 4 像素共享同一随机数，在中下部形成明显水平砖块与周期网格。
 
-12MP（`4096 × 3072`）的最大像素序号为 `12,582,911`，仍小于 `2^24`，`ULP = 1.0`，因此不会产生上述砖块状重复；但同源的伪随机颗粒依然存在，脚本同样会反演。
+12MP RAW（`4096 × 3072`）的最大像素序号为 `12,582,911`，仍小于 `2^24`，`ULP = 1.0`，因此不会产生上述砖块状重复；但在带有 HybridRaw 加噪阶段的 12MP RAW 中，同源的伪随机颗粒依然存在，脚本同样会反演。
 
 ![](assets/cause_1a_rounding.avif)
 
