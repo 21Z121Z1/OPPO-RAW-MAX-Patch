@@ -1569,97 +1569,192 @@ def _x7u_index(y, x, width):
     return row + np.asarray(x + left, dtype=np.float32)
 
 
+# Octave layout for the 144-segment Adreno 750 SFU table covering [2**-11, 1.0):
+# (exponent, segment_count, segment_index_bits).
+_A750_OCTAVES = (
+    (-1, 32, 5), (-2, 32, 5), (-3, 16, 4),
+    (-4, 8, 3), (-5, 8, 3), (-6, 8, 3), (-7, 8, 3),
+    (-8, 8, 3), (-9, 8, 3), (-10, 8, 3), (-11, 8, 3),
+)
+
+# Per-segment fixed-point LSB offsets relative to rounded degree-2 Chebyshev polynomials
+# calibrated against physical Snapdragon 8 Gen 3 / Adreno 750 GLES 3.2 output.
+_A750_SFU_DELTAS = {
+    3: (0, -1, 0), 16: (0, -1, 0), 22: (1, -11, -1), 25: (1, -9, -1), 26: (1, -8, 0), 29: (0, -1, 0),
+    30: (0, -3, 0), 31: (0, 0, -1), 33: (0, -1, 0), 36: (0, -1, -1), 38: (0, 0, -1), 39: (0, 0, -1),
+    40: (0, -1, 0), 41: (0, 0, -1), 42: (0, -1, -1), 43: (0, -1, 0), 46: (0, 0, -1), 47: (0, 0, -1),
+    48: (1, -3, 0), 51: (1, -2, 0), 53: (1, -5, 0), 54: (0, -1, 0), 55: (0, 0, -1), 56: (1, -5, -1),
+    59: (0, -1, 0), 62: (0, -1, -1), 63: (0, -1, 0), 64: (0, -1, 0), 65: (0, -1, -1), 66: (0, 0, -1),
+    67: (0, -1, 0), 68: (0, -1, -1), 69: (0, 0, -1), 73: (0, -1, 0), 75: (0, -1, 0), 80: (3, 0, -1),
+    81: (2, -2, 0), 82: (2, 1, 0), 83: (0, -2, 0), 84: (0, 1, 0), 85: (0, 1, 0), 86: (0, -1, -1),
+    87: (0, 0, -1), 88: (0, -2, -1), 89: (0, 0, -1), 90: (0, 0, -1), 91: (0, -1, -1), 93: (0, -1, 0),
+    94: (0, -2, 0), 95: (0, -2, -1), 96: (0, -3, -1), 97: (0, 1, 0), 98: (0, -3, -1), 99: (1, -3, 0),
+    100: (0, 1, 0), 101: (0, -3, 0), 102: (0, 1, -1), 104: (0, -3, -1), 105: (0, 0, -1), 106: (0, -3, -1),
+    107: (0, 5, -1), 108: (0, -2, 0), 109: (0, 5, 0), 110: (0, 6, 0), 111: (0, 5, 0), 112: (0, -3, 0),
+    113: (0, 1, 0), 115: (0, -5, -1), 116: (0, -7, -1), 117: (0, -1, 0), 118: (0, 1, 0), 119: (0, -3, 0),
+    120: (0, -2, -1), 121: (0, -1, 0), 122: (0, 0, -1), 123: (0, -7, -1), 124: (0, -3, -1), 125: (0, 2, 0),
+    126: (0, 2, -1), 127: (0, -2, -1), 128: (0, -2, -1), 129: (0, -2, -1), 130: (0, -1, -1), 131: (0, -3, -1),
+    132: (0, 0, -1), 133: (0, 1, -1), 134: (0, -2, -1), 135: (0, 0, -1), 136: (0, -2, 0), 137: (0, 1, 0),
+    138: (0, 1, 0), 139: (0, 1, 0), 140: (0, -2, 0), 141: (0, -1, 0), 142: (0, -2, 0), 143: (0, -2, 0),
+}
+
+
 def _build_adreno750_sfu_tables():
-    """Analytic piecewise-quadratic Chebyshev tables for sin(pi/2 * fc) on [0, 1)."""
-    def cheb_quad(starts, step):
-        mid = starts + 0.5 * step
-        half = 0.5 * step
-        tk = np.cos((np.arange(16) + 0.5) * np.pi / 16.0)
-        yk = np.sin(0.5 * np.pi * (mid[:, None] + half * tk[None, :]))
+    """Build exact fixed-point (C0, C1, C2) SFU tables for sin(pi/2 * fc) on [2**-11, 1.0)."""
+    tk = np.cos((np.arange(16) + 0.5) * np.pi / 16.0)
+    tables = []
+    seg_global = 0
+    for e_oct, nseg, seg_bits in _A750_OCTAVES:
+        lo = 2.0 ** e_oct
+        step = lo / nseg
+        scale_exp = e_oct - 30
+        starts = lo + np.arange(nseg) * step
+        yk = np.sin(0.5 * np.pi * (starts[:, None] + 0.5 * step + 0.5 * step * tk[None, :]))
         a0 = np.mean(yk, axis=1)
         a1 = 2.0 * np.mean(yk * tk[None, :], axis=1)
         a2 = 2.0 * np.mean(yk * (2.0 * tk[None, :] ** 2 - 1.0), axis=1)
-        return a0 - a1 + a2, 2.0 * a1 - 8.0 * a2, 8.0 * a2
+        ch0 = a0 - a1 + a2
+        ch1 = 2.0 * a1 - 8.0 * a2
+        ch2 = 8.0 * a2
+        rows = np.empty((nseg, 3), dtype=np.int64)
+        for s in range(nseg):
+            d0, d1, d2 = _A750_SFU_DELTAS.get(seg_global, (0, 0, 0))
+            rows[s, 0] = int(round(ch0[s] / (2.0 ** (scale_exp + 5)))) + d0
+            rows[s, 1] = int(round(ch1[s] / (2.0 ** (scale_exp + 3)))) + d1
+            rows[s, 2] = int(round((-ch2[s]) / (2.0 ** (scale_exp + 6)))) + d2
+            seg_global += 1
+        tables.append((e_oct, nseg, seg_bits, rows))
+    return tuple(tables)
 
-    return (
-        cheb_quad(0.5 + np.arange(32) / 64.0, 1.0 / 64.0),
-        cheb_quad(0.0625 + np.arange(56) / 128.0, 1.0 / 128.0),
-        cheb_quad(np.arange(16) / 256.0, 1.0 / 256.0),
-    )
 
-
-_A750_C2, _A750_C1, _A750_C0 = _build_adreno750_sfu_tables()
+_A750_SFU_TABLES = _build_adreno750_sfu_tables()
 
 
 def _adreno750_sin_f32(x: np.ndarray) -> np.ndarray:
-    """Adreno 750 float32 sin: 48-bit 2/pi reduction, RTZ float32 fold, 104-segment Chebyshev SFU."""
+    """Bit-exact Adreno 750 float32 sin: 52-bit RTZ 2/pi reduction + 144-segment fixed-point SFU."""
     x = np.asarray(x, dtype=np.float32)
-    bits = x.view(np.uint32)
+    orig_shape = x.shape
+    x_flat = x.ravel()
+    bits = x_flat.view(np.uint32)
     sgn = (bits >> np.uint32(31)).astype(np.uint8)
     exp = ((bits >> np.uint32(23)) & np.uint32(0xFF)).astype(np.int32) - 127
     man = ((bits & np.uint32(0x7FFFFF)) | np.uint32(0x800000)).astype(np.uint64)
-    sh = exp - 23
+
+    # 24-bit mantissa x 48-bit (2/pi) -> top 52 bits (RTZ).
     p_lo = man * np.uint64(0x6E4E44)
-    p_hi = man * np.uint64(0xA2F983)
-    mask50 = np.uint64((1 << 50) - 1)
-    res = np.empty(x.shape, dtype=np.uint64)
-    pos = sh >= 0
-    if np.any(pos):
-        s = sh[pos].astype(np.uint64)
-        t1 = np.where(s < 26, (p_hi[pos] << (s + np.uint64(24))) & mask50, np.uint64(0))
-        t2 = np.where(s < 50, (p_lo[pos] << s) & mask50, np.uint64(0))
-        res[pos] = (t1 + t2) & mask50
-    neg = ~pos
-    if np.any(neg):
-        s = (-sh[neg]).astype(np.uint64)
-        hi48 = p_hi[neg] + (p_lo[neg] >> np.uint64(24))
-        lo24 = p_lo[neg] & np.uint64(0xFFFFFF)
-        res[neg] = np.where(
-            s <= 24,
-            ((hi48 << (np.uint64(24) - s)) + (lo24 >> s)) & mask50,
-            np.where(s < 88, (hi48 >> np.minimum(s - np.uint64(24), np.uint64(63))) & mask50, np.uint64(0)),
-        )
-    q = ((res >> np.uint64(48)) & np.uint64(3)).astype(np.uint8)
-    frac = res & np.uint64((1 << 48) - 1)
-    f_int = np.where((q & 1) != 0, np.uint64(1 << 48) - frac, frac)
-    fd = f_int.astype(np.float64) * (2.0 ** -48)
-    fc32 = fd.astype(np.float32)
-    over = fc32.astype(np.float64) > fd
-    if np.any(over):
-        fb = fc32.view(np.uint32).copy()
-        fb[over] -= np.uint32(1)
-        fc32 = fb.view(np.float32)
-    fc = fc32.astype(np.float64)
-    y = np.empty_like(fc)
-    m2 = fc >= 0.5
-    m1 = (~m2) & (fc >= 0.0625)
-    m0 = ~m2 & ~m1
-    scale21 = float(1 << 21)
-    inv21 = 1.0 / scale21
-    if np.any(m2):
-        xv = fc[m2]
-        z = (xv - 0.5) * 64.0
-        idx = np.clip(np.floor(z).astype(np.int32), 0, 31)
-        u = z - idx
-        ut = np.floor((xv - (0.5 + idx * (1.0 / 64.0))) * scale21) * (inv21 * 64.0)
-        y[m2] = _A750_C2[0][idx] + _A750_C2[1][idx] * u + _A750_C2[2][idx] * (ut * ut)
-    if np.any(m1):
-        xv = fc[m1]
-        z = (xv - 0.0625) * 128.0
-        idx = np.clip(np.floor(z).astype(np.int32), 0, 55)
-        u = z - idx
-        ut = np.floor((xv - (0.0625 + idx * (1.0 / 128.0))) * scale21) * (inv21 * 128.0)
-        y[m1] = _A750_C1[0][idx] + _A750_C1[1][idx] * u + _A750_C1[2][idx] * (ut * ut)
-    if np.any(m0):
-        xv = fc[m0]
-        z = xv * 256.0
-        idx = np.clip(np.floor(z).astype(np.int32), 0, 15)
-        u = z - idx
-        ut = np.floor((xv - idx * (1.0 / 256.0)) * scale21) * (inv21 * 256.0)
-        y[m0] = _A750_C0[0][idx] + _A750_C0[1][idx] * u + _A750_C0[2][idx] * (ut * ut)
-    yf = np.clip(y, 0.0, 1.0).astype(np.float32)
+    p_hi = man * np.uint64(0xA2F983) + (p_lo >> np.uint64(24))
+    lo24 = p_lo & np.uint64(0xFFFFFF)
+    is71 = (p_hi >> np.uint64(47)) != np.uint64(0)
+    p52 = np.where(
+        is71,
+        (p_hi << np.uint64(4)) | (lo24 >> np.uint64(20)),
+        (p_hi << np.uint64(5)) | (lo24 >> np.uint64(19)),
+    )
+    frac_bits = np.where(is71, 51, 52) - exp
+
+    q = np.zeros(x_flat.shape, dtype=np.uint8)
+    fc_u = np.zeros(x_flat.shape, dtype=np.uint32)
+    valid = (exp >= -126) & (exp < 128)
+
+    m_small = valid & (frac_bits >= 52)
+    if np.any(m_small):
+        e32 = 51 - frac_bits[m_small]
+        ok = e32 >= -126
+        if np.any(ok):
+            idx = np.flatnonzero(m_small)[ok]
+            m24 = (p52[idx] >> np.uint64(28)).astype(np.uint32) & np.uint32(0x7FFFFF)
+            fc_u[idx] = ((e32[ok] + 127).astype(np.uint32) << np.uint32(23)) | m24
+
+    m_mid = valid & (frac_bits > 0) & (frac_bits < 52)
+    if np.any(m_mid):
+        fb_m = frac_bits[m_mid].astype(np.uint64)
+        p_m = p52[m_mid]
+        q_m = ((p_m >> fb_m) & np.uint64(3)).astype(np.uint8)
+        q[m_mid] = q_m
+        frac_m = p_m & ((np.uint64(1) << fb_m) - np.uint64(1))
+        odd_m = (q_m & 1) != 0
+        f_int = np.where(odd_m, (np.uint64(1) << fb_m) - frac_m, frac_m)
+        nz = f_int != np.uint64(0)
+        if np.any(nz):
+            idx = np.flatnonzero(m_mid)[nz]
+            fi = f_int[nz]
+            fb_nz = frac_bits[idx]
+            odd_nz = odd_m[nz]
+            bl = ((fi.astype(np.float64).view(np.uint64) >> np.uint64(52)) & np.uint64(0x7FF)).astype(np.int32) - 1022
+            e32 = (bl - 1) - fb_nz
+            ok = e32 >= -126
+            if np.any(ok):
+                idx = idx[ok]
+                fi = fi[ok]
+                bl = bl[ok]
+                e32 = e32[ok]
+                odd_nz = odd_nz[ok]
+                gt24 = bl > 24
+                sh_r = np.where(gt24, bl - 24, 0).astype(np.uint64)
+                sh_l = np.where(gt24, 0, 24 - bl).astype(np.uint64)
+                m24 = np.where(gt24, fi >> sh_r, fi << sh_l)
+                lo_zero = np.where(gt24, (fi & ((np.uint64(1) << sh_r) - np.uint64(1))) == np.uint64(0), True)
+                fb_u = ((e32 + 127).astype(np.uint32) << np.uint32(23)) | (m24.astype(np.uint32) & np.uint32(0x7FFFFF))
+                fc_u[idx] = np.where(odd_nz & lo_zero, fb_u - np.uint32(1), fb_u)
+
+    m_huge = valid & (frac_bits <= 0)
+    if np.any(m_huge):
+        sh_h = (-frac_bits[m_huge]).astype(np.uint64)
+        q[m_huge] = np.where(sh_h < 2, (p52[m_huge] << sh_h) & np.uint64(3), np.uint64(0)).astype(np.uint8)
+
+    out_u = np.zeros(x_flat.shape, dtype=np.uint32)
+    e_fc = ((fc_u >> np.uint32(23)) & np.uint32(0xFF)).astype(np.int32) - 127
+
+    # Small-angle linear path for fc < 2**-11.
+    m_lin = (fc_u != np.uint32(0)) & (e_fc < -11)
+    if np.any(m_lin):
+        m_fc = ((fc_u[m_lin] & np.uint32(0x7FFFFF)) | np.uint32(0x800000)).astype(np.uint64)
+        ef = e_fc[m_lin]
+        prod = (m_fc * np.uint64(0xC90FDA)) & ~np.uint64(0xFFFF)
+        hi = (prod >> np.uint64(47)) != np.uint64(0)
+        sh = np.where(hi, np.uint64(24), np.uint64(23))
+        m_out = prod >> sh
+        rem = prod & ((np.uint64(1) << sh) - np.uint64(1))
+        half = np.uint64(1) << (sh - np.uint64(1))
+        m_out = m_out + ((rem > half) | ((rem == half) & ((m_out & np.uint64(1)) != np.uint64(0)))).astype(np.uint64)
+        carry = m_out >= np.uint64(1 << 24)
+        m_out = np.where(carry, m_out >> np.uint64(1), m_out)
+        e_out = ef + hi.astype(np.int32) + carry.astype(np.int32)
+        out_u[m_lin] = (((e_out + 127).astype(np.uint32)) << np.uint32(23)) | (m_out.astype(np.uint32) & np.uint32(0x7FFFFF))
+
+    # 144-segment fixed-point quadratic SFU for fc in [2**-11, 1.0).
+    for e_oct, nseg, seg_bits, table in _A750_SFU_TABLES:
+        mo = e_fc == e_oct
+        if not np.any(mo):
+            continue
+        u_bits = 23 - seg_bits
+        sh1 = u_bits - 3
+        scale_exp = e_oct - 30
+        f_sub = fc_u[mo]
+        s_idx = (f_sub >> np.uint32(u_bits)) & np.uint32(nseg - 1)
+        u_int = (f_sub & np.uint32((1 << u_bits) - 1)).astype(np.int64)
+        u15 = u_int >> (u_bits - 15)
+        sq = (u15 * u15) >> 11
+        acc = (table[s_idx, 0] << 5) + ((table[s_idx, 1] * u_int) >> sh1) + (~((table[s_idx, 2] * sq) >> 13))
+        if e_oct == -1:
+            m_one = (s_idx == 31) & (acc >= 0x7FFFFFFF)
+            m24 = np.minimum((acc + 0x40) >> 7, np.int64(0xFFFFFF)).astype(np.uint32)
+            out_u[mo] = np.where(m_one, np.uint32(0x3F800000), np.uint32(0x3F000000) | (m24 & np.uint32(0x7FFFFF)))
+        else:
+            m31 = acc >= (1 << 31)
+            sh = np.where(m31, 8, 7)
+            m24 = (acc + (np.int64(1) << (sh - 1))) >> sh
+            carry = m24 >= (1 << 24)
+            m24 = np.where(carry, m24 >> 1, m24)
+            e32 = (np.where(m31, 31, 30) + scale_exp) + carry.astype(np.int64)
+            out_u[mo] = (((e32 + 127).astype(np.uint32)) << np.uint32(23)) | (m24.astype(np.uint32) & np.uint32(0x7FFFFF))
+
+    out_u[e_fc >= 0] = np.uint32(0x3F800000)
     sign_out = sgn ^ ((q >> 1) & 1)
-    return np.where(x == np.float32(0.0), x, np.where(sign_out != 0, -yf, yf))
+    is_zero = (bits & np.uint32(0x7FFFFFFF)) == np.uint32(0)
+    out_u = np.where(is_zero, bits, out_u | (sign_out.astype(np.uint32) << np.uint32(31)))
+    out_u = np.where(exp == 128, np.uint32(0x7FC00000), out_u)
+    return out_u.view(np.float32).reshape(orig_shape)
 
 
 def _pro_random_x7u(x: np.ndarray) -> np.ndarray:
