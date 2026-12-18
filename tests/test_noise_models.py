@@ -90,6 +90,24 @@ class NoiseModelTests(unittest.TestCase):
         # Elementwise determinism
         extended = np.append(xs, np.float32(1 << 26))
         np.testing.assert_array_equal(raw._adreno750_sin_f32(extended)[:-1].view(np.uint32), vals.view(np.uint32))
+        # Bit-exact regression vectors sampled on physical Snapdragon 8 Gen 3 / Adreno 750 GLES 3.2
+        vectors = (
+            (0x48F4E740, 0x3EDE8CBD),  # 501562.0
+            (0x48F4E760, 0x3F7E1FD2),  # 501563.0
+            (0x48F4E780, 0x3F235540),  # 501564.0
+            (0x48F4E7A0, 0xBE9B4076),  # 501565.0
+            (0x4B800000, 0xBF47917C),  # 2**24
+            (0x4C000000, 0xBF79FD0A),  # 2**25
+            (0x4BFF3CB4, 0x3D10D4E1),  # odd-quadrant borrow
+            (0x4C453848, 0xBEB608EF),  # 51700000.0
+            (0x4BBDBFA8, 0xBEE1EC5E),  # 24870736.0
+            (0x4C3CE127, 0xBF4BDC16),  # 49513628.0
+            (0x3FC90960, 0x3F7FFFFF),  # near pi/2 below 1.0 threshold
+            (0x3FC90769, 0x3F800000),  # near pi/2 at 1.0 threshold
+        )
+        vin = np.array([u for u, _ in vectors], dtype=np.uint32).view(np.float32)
+        vexp = np.array([y for _, y in vectors], dtype=np.uint32)
+        np.testing.assert_array_equal(raw._adreno750_sin_f32(vin).view(np.uint32), vexp)
 
 
 if __name__ == "__main__":
