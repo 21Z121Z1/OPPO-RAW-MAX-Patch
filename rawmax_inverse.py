@@ -37,6 +37,40 @@ def _pro_gauss(x: np.ndarray, y: np.ndarray) -> np.ndarray:
     return np.sqrt(np.float32(-2.0) * np.log(x)) * np.cos(TWO_PI * y)
 
 
+def _det_log_f64(u_f32: np.ndarray) -> np.ndarray:
+    """Deterministic natural log for positive finite float32 inputs using pure IEEE-754 arithmetic."""
+    bits = np.asarray(u_f32, dtype=np.float32).view(np.uint32)
+    adj = bits + np.uint32(0x3F800000 - 0x3F3504F3)
+    exp_u = adj >> np.uint32(23)
+    exp = exp_u.astype(np.int32) - np.int32(127)
+    m_bits = (bits - (exp_u << np.uint32(23))) + np.uint32(0x3F800000)
+    m = m_bits.view(np.float32).astype(np.float64)
+    z = (m - 1.0) / (m + 1.0)
+    z2 = z * z
+    poly = (((((1.0 / 11.0) * z2 + (1.0 / 9.0)) * z2 + (1.0 / 7.0)) * z2 + (1.0 / 5.0)) * z2 + (1.0 / 3.0)) * z2 + 1.0
+    return exp.astype(np.float64) * 0.69314718055994530942 + (2.0 * z) * poly
+
+
+def _det_cos_2pi_f64(v_f32: np.ndarray) -> np.ndarray:
+    """Deterministic cos(2*pi*v) for v in [0, 1] using pure IEEE-754 arithmetic."""
+    v = np.asarray(v_f32, dtype=np.float64)
+    v = np.where(v > 0.5, 1.0 - v, v)
+    neg = v > 0.25
+    t = np.where(neg, 0.5 - v, v)
+    x = t * 6.2831853071795864769
+    x2 = x * x
+    c = ((((((1.0 / 87178291200.0) * x2 - (1.0 / 479001600.0)) * x2
+            + (1.0 / 3628800.0)) * x2 - (1.0 / 40320.0)) * x2
+          + (1.0 / 720.0)) * x2 - (1.0 / 24.0)) * x2 + 0.5
+    res = 1.0 - x2 * c
+    return np.where(neg, -res, res)
+
+
+def _det_gauss_f64(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Platform-independent Box-Muller Gaussian sample in float64 (zero libm log/cos calls)."""
+    return np.sqrt(np.maximum(0.0, -2.0 * _det_log_f64(x))) * _det_cos_2pi_f64(y)
+
+
 def _std_noise_s(s: np.ndarray) -> np.ndarray:
     s = np.asarray(s, dtype=np.float32)
     g0 = _pro_gauss(_pro_random(s + np.float32(1.0)), _pro_random(s + np.float32(100.0)))
@@ -365,6 +399,11 @@ def decode_dng_raw(path: Path, expected_w: int, expected_h: int) -> np.ndarray:
 _OWNER = b"RawMaxCompact" + bytes(1)
 _HEADER = struct.Struct("<8sBBBBIIfII8d32s32s")
 _VERSION_MAGIC = b"RMAXBAY1"
+_VERSION_MAGIC_V2 = b"RMAXBAY2"
+_SIN_MODES_V2 = ("ieee32", "adreno840", "mali", "x7u_750")
+_CFA_PATTERNS_V2 = ("RGGB", "GRBG", "GBRG", "BGGR")
+_HEADER_V2 = struct.Struct("<8sBBBBBBHIIfIIII8d32s32s")
+_MIN_HEADER_SIZE = min(_HEADER.size, _HEADER_V2.size)
 _PRIVATE_TAG = 0xC634
 _MAX_PIXELS = 1 << 26
 _MAX_PAYLOAD = 280 * 1024 * 1024
@@ -455,7 +494,7 @@ def _read_private(path, require=False):
             if entry is None:
                 raise ValueError("缺少恢复数据，请使用本脚本处理后的 DNG")
             _, kind, n, at = entry
-            if kind != 1 or not len(_OWNER) + _HEADER.size + 32 <= n <= _MAX_PAYLOAD or at < 8 or at + n > len(buf):
+            if kind != 1 or not len(_OWNER) + _MIN_HEADER_SIZE + 32 <= n <= _MAX_PAYLOAD or at < 8 or at + n > len(buf):
                 raise ValueError("DNGPrivateData 类型、长度或偏移有误")
             return bytes(buf[at:at + n])
 
@@ -536,10 +575,283 @@ def _split_recovery(data):
     if data.startswith(_OWNER + _FRAME_MAGIC):
         at = len(_OWNER)
         start = at + _FRAME.size
-        if len(data) < start + len(_OWNER) + _HEADER.size + 32:
+        if len(data) < start + len(_OWNER) + _MIN_HEADER_SIZE + 32:
             raise ValueError("恢复数据的文件边界记录不完整")
         return _FRAME.unpack_from(data, at)[1:], data[start:]
     return None, data
+
+
+def _encode_uvarint_u64(vals: np.ndarray) -> bytes:
+    """Vectorized canonical LEB128 uvarint encoder for values in [0, 2**28)."""
+    v = np.asarray(vals, dtype=np.uint64)
+    if v.size == 0:
+        return b""
+    if int(v.max()) >= (1 << 28):
+        raise ValueError("uvarint 数值超出范围")
+    b1 = v < 0x80
+    if b1.all():
+        return v.astype(np.uint8).tobytes()
+    b2 = (~b1) & (v < 0x4000)
+    b3 = (~b1) & (~b2) & (v < 0x200000)
+    b4 = (~b1) & (~b2) & (~b3)
+    lens = np.ones(v.size, dtype=np.int64) + (~b1) + (~b1 & ~b2) + b4
+    buf = np.empty(int(lens.sum()), dtype=np.uint8)
+    pos = np.empty(v.size, dtype=np.int64)
+    pos[0] = 0
+    if v.size > 1:
+        np.cumsum(lens[:-1], out=pos[1:])
+    if np.any(b1):
+        buf[pos[b1]] = v[b1].astype(np.uint8)
+    if np.any(b2):
+        x, p = v[b2], pos[b2]
+        buf[p] = ((x & 0x7F) | 0x80).astype(np.uint8)
+        buf[p + 1] = (x >> 7).astype(np.uint8)
+    if np.any(b3):
+        x, p = v[b3], pos[b3]
+        buf[p] = ((x & 0x7F) | 0x80).astype(np.uint8)
+        buf[p + 1] = (((x >> 7) & 0x7F) | 0x80).astype(np.uint8)
+        buf[p + 2] = (x >> 14).astype(np.uint8)
+    if np.any(b4):
+        x, p = v[b4], pos[b4]
+        buf[p] = ((x & 0x7F) | 0x80).astype(np.uint8)
+        buf[p + 1] = (((x >> 7) & 0x7F) | 0x80).astype(np.uint8)
+        buf[p + 2] = (((x >> 14) & 0x7F) | 0x80).astype(np.uint8)
+        buf[p + 3] = (x >> 21).astype(np.uint8)
+    return buf.tobytes()
+
+
+def _decode_uvarint_u64(buf, offset: int, count: int, max_bytes: int):
+    """Vectorized canonical LEB128 uvarint decoder returning (uint64 array, next_offset)."""
+    if count == 0:
+        return np.empty(0, dtype=np.uint64), offset
+    if offset >= len(buf):
+        raise ValueError("恢复数据的变长编码流不完整")
+    arr = np.frombuffer(buf, dtype=np.uint8, offset=offset)
+    ends = np.flatnonzero(arr < 0x80)
+    if ends.size < count:
+        raise ValueError("恢复数据的变长编码条目不足")
+    end_pos = ends[:count].astype(np.int64)
+    start_pos = np.empty(count, dtype=np.int64)
+    start_pos[0] = 0
+    if count > 1:
+        start_pos[1:] = end_pos[:-1] + 1
+    lens = end_pos - start_pos + 1
+    if int(lens.max()) > max_bytes:
+        raise ValueError("恢复数据的变长编码长度超限")
+    multi = lens > 1
+    if np.any(multi) and np.any(arr[end_pos[multi]] == 0):
+        raise ValueError("恢复数据包含非规范变长编码")
+    vals = np.empty(count, dtype=np.uint64)
+    m1 = lens == 1
+    if np.any(m1):
+        vals[m1] = arr[start_pos[m1]]
+    m2 = lens == 2
+    if np.any(m2):
+        p = start_pos[m2]
+        vals[m2] = (arr[p].astype(np.uint64) & 0x7F) | (arr[p + 1].astype(np.uint64) << 7)
+    m3 = lens == 3
+    if np.any(m3):
+        p = start_pos[m3]
+        vals[m3] = ((arr[p].astype(np.uint64) & 0x7F)
+                    | ((arr[p + 1].astype(np.uint64) & 0x7F) << 7)
+                    | (arr[p + 2].astype(np.uint64) << 14))
+    m4 = lens == 4
+    if np.any(m4):
+        p = start_pos[m4]
+        vals[m4] = ((arr[p].astype(np.uint64) & 0x7F)
+                    | ((arr[p + 1].astype(np.uint64) & 0x7F) << 7)
+                    | ((arr[p + 2].astype(np.uint64) & 0x7F) << 14)
+                    | (arr[p + 3].astype(np.uint64) << 21))
+    return vals, offset + int(end_pos[-1]) + 1
+
+
+def _unpack_bits_checked(buf, offset: int, count: int, label: str):
+    nbytes = (count + 7) // 8
+    if offset + nbytes > len(buf):
+        raise ValueError(f"{label}数据长度不足")
+    if nbytes == 0:
+        return np.empty(0, dtype=np.bool_), offset
+    chunk = buf[offset:offset + nbytes]
+    if count % 8 and chunk[-1] >> (count % 8):
+        raise ValueError(f"{label}的填充位不为零")
+    bits = np.unpackbits(np.frombuffer(chunk, dtype=np.uint8), bitorder="little", count=count).view(np.bool_)
+    return bits, offset + nbytes
+
+
+def _predicted_v2_cfa(clean, predictor, sin_mode, cfa, is_x7u, shift, params):
+    """Deterministic forward predictor for v2 recovery across 3-channel RGB CFA and 2x2 Y_lum models."""
+    p = np.asarray(params, dtype=np.float64)
+    if not np.any(p):
+        return clean.copy()
+    h, w = clean.shape
+    out = np.empty_like(clean)
+    shift_f32 = np.float32(shift)
+    workers = min(8, _WORKERS)
+
+    if predictor == 0:
+        shot_2x2 = p[:4].reshape(1, 2, 1, 2)
+        read_2x2 = p[4:8].reshape(1, 2, 1, 2)
+        strips = [(y0, min(h, y0 + 128)) for y0 in range(0, h, 128)]
+
+        def _run_ylum(yr):
+            y0, y1 = yr
+            rows = y1 - y0
+            f = _contiguous_gauss_gen(y0 * w, rows * w, shift_f32, sin_mode, deterministic=True).reshape(rows, w, 3)
+            g = (f[..., 0] + f[..., 1]) + f[..., 2]
+            c64 = clean[y0:y1].astype(np.float64)
+            yl = compute_y_lum(c64).reshape(rows // 2, 2, w // 2, 2)
+            amp = np.sqrt(shot_2x2 * yl + read_2x2).reshape(rows, w)
+            out[y0:y1] = np.rint(np.clip(c64 + amp * g, 0.0, 65535.0)).astype(np.uint16)
+
+        if len(strips) > 1 and workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(_run_ylum, strips))
+        else:
+            for yr in strips:
+                _run_ylum(yr)
+        return out
+
+    a0, a1, a2 = p[0] / 256.0, p[1] / 256.0, p[2] / 256.0
+    b0, b1, b2 = p[3], p[4], p[5]
+    strips = list(range(0, h, 96))
+
+    def _run_rgb(y):
+        end = min(y + 96, h)
+        lo, hi = max(y - 6, 0), min(h, end + 6)
+        if is_x7u:
+            f = _strip_gauss_x7u(lo, hi, w, deterministic=True)
+        else:
+            f = _contiguous_gauss_gen(lo * w, (hi - lo) * w, shift_f32, sin_mode, deterministic=True).reshape(hi - lo, w, 3)
+        rgb = _camera_rgb_cfa(clean[lo:hi].astype(np.float32), cfa).astype(np.float64)
+        d0 = np.sqrt(rgb[..., 0] * a0 + b0) * f[..., 0]
+        d1 = np.sqrt(rgb[..., 1] * a1 + b1) * f[..., 1]
+        d2 = np.sqrt(rgb[..., 2] * a2 + b2) * f[..., 2]
+        delta = (d0 + d1) + d2
+        pred = np.rint(np.clip(clean[lo:hi].astype(np.float64) + delta, 0.0, 65535.0)).astype(np.uint16)
+        out[y:end] = pred[y - lo:end - lo]
+
+    if len(strips) > 1 and workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(_run_rgb, strips))
+    else:
+        for y in strips:
+            _run_rgb(y)
+    return out
+
+
+def _pack_recovery_v2(orig, clean, predictor, sin_mode, cfa, is_x7u, shift, params):
+    h, w = orig.shape
+    p = tuple(float(x) for x in params)
+    if len(p) != 8:
+        raise ValueError("恢复预测参数数量必须为 8")
+    _check_predictor(float(shift), p)
+    sin_id = _SIN_MODES_V2.index(sin_mode)
+    cfa_id = _CFA_PATTERNS_V2.index(cfa)
+    flags = 1 if is_x7u else 0
+    shift_f32 = np.float32(shift)
+    guess = _predicted_v2_cfa(clean, predictor, sin_mode, cfa, is_x7u, shift_f32, p)
+    err = orig.astype(np.int32).ravel() - guess.astype(np.int32).ravel()
+    nz_idx = np.flatnonzero(err)
+    nz_count = int(nz_idx.size)
+    nz_vals = err[nz_idx]
+    is_pm1 = (nz_vals == 1) | (nz_vals == -1)
+    esc_count = int(nz_count - int(np.count_nonzero(is_pm1)))
+
+    sign_bytes = np.packbits((nz_vals[is_pm1] > 0).astype(np.uint8), bitorder="little").tobytes() if (nz_count - esc_count) else b""
+    if esc_count:
+        esc_flag_bytes = np.packbits((~is_pm1).astype(np.uint8), bitorder="little").tobytes()
+        esc_v = nz_vals[~is_pm1].astype(np.int64)
+        esc_zz = ((esc_v << 1) ^ (esc_v >> 63)).astype(np.uint64)
+        esc_bytes = _encode_uvarint_u64(esc_zz)
+    else:
+        esc_flag_bytes = b""
+        esc_bytes = b""
+    val_tail = sign_bytes + esc_flag_bytes + esc_bytes
+
+    total = w * h
+
+    def _build_sparse():
+        if nz_count:
+            gaps = np.empty(nz_count, dtype=np.uint64)
+            gaps[0] = nz_idx[0]
+            if nz_count > 1:
+                gaps[1:] = np.diff(nz_idx) - 1
+            raw_buf = _encode_uvarint_u64(gaps) + val_tail
+        else:
+            raw_buf = b""
+        return 0, len(raw_buf), zlib.compress(raw_buf, 6)
+
+    def _build_dense():
+        mask = err != 0
+        raw_buf = np.packbits(mask, bitorder="little").tobytes() + val_tail
+        return 1, len(raw_buf), zlib.compress(raw_buf, 6)
+
+    if nz_count == 0 or nz_count * 20 < total:
+        codec, raw_size, comp = _build_sparse()
+    elif nz_count * 5 > total:
+        codec, raw_size, comp = _build_dense()
+    else:
+        cand_s = _build_sparse()
+        cand_d = _build_dense()
+        codec, raw_size, comp = cand_s if len(cand_s[2]) <= len(cand_d[2]) else cand_d
+
+    hd = _HEADER_V2.pack(
+        _VERSION_MAGIC_V2, 2, predictor, sin_id, cfa_id, flags, codec, 0,
+        w, h, float(shift_f32), nz_count, esc_count, raw_size, len(comp),
+        *p, _cfa_sha(clean), _cfa_sha(orig),
+    )
+    data = _OWNER + hd + comp
+    full_payload = data + hashlib.sha256(data).digest()
+    key = (2, predictor, sin_id, cfa_id, flags, float(shift_f32), *p)
+    verified = _unpack_recovery(full_payload, clean, cached=(key, guess))
+    if not np.array_equal(verified, orig):
+        raise RuntimeError("恢复数据写前回验失败：还原像素与原图不一致")
+    return full_payload
+
+
+def _recovery_fields_v2(data, clean):
+    payload = memoryview(data)
+    if len(data) < len(_OWNER) + _HEADER_V2.size + 32 or hashlib.sha256(payload[:-32]).digest() != data[-32:]:
+        raise ValueError("恢复数据未通过 SHA-256 校验")
+    (magic, version, predictor, sin_id, cfa_id, flags, codec, reserved,
+     w, h, shift, nz_count, esc_count, raw_size, comp_size, *rest) = _HEADER_V2.unpack_from(data, len(_OWNER))
+    params = rest[:8]
+    clean_sha, orig_sha = rest[8], rest[9]
+    if (magic != _VERSION_MAGIC_V2 or version != 2 or predictor not in (0, 1)
+            or sin_id >= len(_SIN_MODES_V2) or cfa_id >= len(_CFA_PATTERNS_V2)
+            or (flags & ~1) or codec not in (0, 1) or reserved
+            or w < 4 or w % 4 or h < 2 or h % 2 or w * h > _MAX_PIXELS
+            or clean.shape != (h, w)):
+        raise ValueError("恢复数据的版本或图像尺寸不受支持")
+    is_x7u = bool(flags & 1)
+    if is_x7u and (predictor != 1 or sin_id != 3 or w not in _X7U_LAYOUTS):
+        raise ValueError("恢复数据的 X7U 模型标记无效")
+    if predictor == 0 and sin_id == 3:
+        raise ValueError("恢复数据的预测器与正弦模型组合无效")
+    _check_predictor(shift, params)
+    if predictor == 1 and (params[6] != 0.0 or params[7] != 0.0):
+        raise ValueError("恢复数据的三通道保留参数非零")
+    if nz_count > w * h or esc_count > nz_count:
+        raise ValueError("恢复数据的残差计数超出图像范围")
+    beg = len(_OWNER) + _HEADER_V2.size
+    if beg + comp_size + 32 != len(data):
+        raise ValueError("恢复数据长度与记录不符")
+    pm1_count = nz_count - esc_count
+    sign_len = (pm1_count + 7) // 8
+    esc_flag_len = (nz_count + 7) // 8 if esc_count else 0
+    if codec == 0:
+        min_raw = nz_count + sign_len + esc_flag_len + esc_count
+        max_raw = 4 * nz_count + sign_len + esc_flag_len + 3 * esc_count
+    else:
+        mask_len = (w * h + 7) // 8
+        min_raw = mask_len + sign_len + esc_flag_len + esc_count
+        max_raw = mask_len + sign_len + esc_flag_len + 3 * esc_count
+    if not min_raw <= raw_size <= min(max_raw, _MAX_PAYLOAD):
+        raise ValueError("恢复数据的解压长度超出合理范围")
+    if _cfa_sha(clean) != clean_sha:
+        raise ValueError("处理后的 Bayer 数据未通过 SHA-256 校验")
+    return (payload, beg, comp_size, raw_size, predictor, sin_id, cfa_id, flags, codec,
+            w, h, shift, nz_count, esc_count, params, clean_sha, orig_sha)
 
 
 def _recovery_fields(data, clean):
@@ -563,7 +875,87 @@ def _recovery_fields(data, clean):
     return payload, beg, msize, adreno, width, w, h, shift, p
 
 
+def _recovery_magic(data):
+    _, body = _split_recovery(data)
+    if not body.startswith(_OWNER) or len(body) < len(_OWNER) + 8:
+        raise ValueError("无法识别 DNGPrivateData 中的数据")
+    return body, body[len(_OWNER):len(_OWNER) + 8]
+
+
+def _recovery_orig_sha(data, clean):
+    body, magic = _recovery_magic(data)
+    if magic == _VERSION_MAGIC_V2:
+        return _recovery_fields_v2(body, clean)[-1]
+    return _recovery_fields(data, clean)[-1][9]
+
+
+def _unpack_recovery_v2(body, clean, cached=None):
+    (payload, beg, comp_size, raw_size, predictor, sin_id, cfa_id, flags, codec,
+     w, h, shift, nz_count, esc_count, params, _, orig_sha) = _recovery_fields_v2(body, clean)
+    raw_buf = _checked_zlib(payload[beg:beg + comp_size], raw_size)
+    pos = 0
+    if codec == 0:
+        gaps, pos = _decode_uvarint_u64(raw_buf, pos, nz_count, max_bytes=4)
+        if nz_count:
+            idx = np.cumsum(gaps + np.uint64(1), dtype=np.uint64) - np.uint64(1)
+            if int(idx[-1]) >= w * h:
+                raise ValueError("恢复数据的稀疏坐标越界")
+        else:
+            idx = np.empty(0, dtype=np.uint64)
+        mask = None
+    else:
+        mask, pos = _unpack_bits_checked(raw_buf, pos, w * h, "校正位图")
+        if int(np.count_nonzero(mask)) != nz_count:
+            raise ValueError("校正位图与非零残差数量不符")
+        idx = None
+
+    pm1_count = nz_count - esc_count
+    sign_bits, pos = _unpack_bits_checked(raw_buf, pos, pm1_count, "符号位图")
+    pm1_vals = np.where(sign_bits, np.int32(1), np.int32(-1)) if pm1_count else np.empty(0, dtype=np.int32)
+    if esc_count:
+        is_esc, pos = _unpack_bits_checked(raw_buf, pos, nz_count, "逃逸位图")
+        if int(np.count_nonzero(is_esc)) != esc_count:
+            raise ValueError("逃逸位图与大残差数量不符")
+        esc_zz, pos = _decode_uvarint_u64(raw_buf, pos, esc_count, max_bytes=3)
+        esc_vals = ((esc_zz >> np.uint64(1)).astype(np.int64) ^ -(esc_zz & np.uint64(1)).astype(np.int64)).astype(np.int32)
+        if np.any(np.abs(esc_vals) < 2) or np.any(np.abs(esc_vals) > 65535):
+            raise ValueError("大残差数值超出合法范围")
+        vals = np.empty(nz_count, dtype=np.int32)
+        vals[~is_esc] = pm1_vals
+        vals[is_esc] = esc_vals
+    else:
+        vals = pm1_vals
+    if pos != raw_size:
+        raise ValueError("恢复数据的残差流存在多余字节")
+
+    if cached is None:
+        guess = _predicted_v2_cfa(
+            clean, predictor, _SIN_MODES_V2[sin_id], _CFA_PATTERNS_V2[cfa_id],
+            bool(flags & 1), shift, params,
+        )
+    else:
+        key, guess = cached
+        expected_key = (2, predictor, sin_id, cfa_id, flags, float(np.float32(shift)), *params)
+        if expected_key != key or guess.shape != clean.shape or guess.dtype != np.uint16:
+            raise ValueError("恢复预测参数与写入记录不符")
+    out = guess.astype(np.int32).ravel()
+    if nz_count:
+        if codec == 0:
+            out[idx] += vals
+        else:
+            out[mask] += vals
+        if out.min() < 0 or out.max() > 65535:
+            raise ValueError("恢复后的像素值超出 0–65535")
+    result = out.astype(np.uint16).reshape(h, w)
+    if _cfa_sha(result) != orig_sha:
+        raise ValueError("恢复后的 Bayer 数据未通过 SHA-256 校验，可能是浮点计算差异")
+    return result
+
+
 def _unpack_recovery(data, clean, cached=None):
+    body, magic = _recovery_magic(data)
+    if magic == _VERSION_MAGIC_V2:
+        return _unpack_recovery_v2(body, clean, cached=cached)
     payload, beg, msize, adreno, width, w, h, shift, p = _recovery_fields(data, clean)
     mask_size = (w * h + 7) // 8
     mb = _checked_zlib(payload[beg:beg + msize], mask_size)
@@ -845,10 +1237,10 @@ def restore_original(src_path, dst_path):
     if not 0 < w * h <= _MAX_PIXELS:
         raise ValueError("图像尺寸无效或超出恢复上限")
     clean = decode_dng_raw(src_path, w, h)
-    *_, recovery = _recovery_fields(data, clean)
+    orig_sha = _recovery_orig_sha(data, clean)
     frame, _ = _split_recovery(data)
     original = _verified_original(src_path, frame)
-    verify = _pixel_verifier(w, h, recovery[9])
+    verify = _pixel_verifier(w, h, orig_sha)
     if original is not None:
         _publish_new(dst_path, (original,), verify)
         return True
@@ -1762,13 +2154,15 @@ def _pro_random_x7u(x: np.ndarray) -> np.ndarray:
     return np.clip(_fract_f32(np.float32(1_000_000.0) * s), np.float32(0.01), np.float32(1.0))
 
 
-def _x7u_components(x):
+def _x7u_components(x, deterministic: bool = False):
     """Evaluate the deterministic Box-Muller radius and cosine factors for Find X7 Ultra."""
     u = _pro_random_x7u(x)
+    if deterministic:
+        return np.sqrt(np.maximum(0.0, -2.0 * _det_log_f64(u))), _det_cos_2pi_f64(u)
     return np.sqrt(np.float32(-2.0) * np.log(u)), np.cos(TWO_PI * u)
 
 
-def _strip_gauss_x7u(y0: int, y1: int, w: int) -> np.ndarray:
+def _strip_gauss_x7u(y0: int, y1: int, w: int, deterministic: bool = False) -> np.ndarray:
     """Use a shared integer range per strip with the same two roundings as the sampler."""
     y = np.arange(y0, y1, dtype=np.int32)[:, None]
     x = np.arange(w, dtype=np.int32)[None, :]
@@ -1776,12 +2170,13 @@ def _strip_gauss_x7u(y0: int, y1: int, w: int) -> np.ndarray:
     origin = int(s[0, 0])
     last = int(s[-1, -1] + np.float32(300))
     tab = np.arange(origin, last + 1, dtype=np.int32).astype(np.float32)
-    radius, cosine = _x7u_components(tab)
-    out = np.empty(s.shape + (3,), dtype=np.float32)
+    radius, cosine = _x7u_components(tab, deterministic=deterministic)
+    out = np.empty(s.shape + (3,), dtype=np.float64 if deterministic else np.float32)
+    div = 3.0 if deterministic else np.float32(3)
     for i in (1, 2, 3):
         a = (s + np.float32(i)).astype(np.int32) - origin
         b = (s + np.float32(100 * i)).astype(np.int32) - origin
-        out[..., i - 1] = radius[a] * cosine[b] / np.float32(3)
+        out[..., i - 1] = radius[a] * cosine[b] / div
     return out
 
 
@@ -1802,15 +2197,18 @@ def _noise_fn_for_mode(sin_mode: str):
     return _std_noise_s
 
 
-def _rgb_field_mode(n_int: np.ndarray, shift: np.float32, sin_mode: str) -> np.ndarray:
+def _rgb_field_mode(n_int: np.ndarray, shift: np.float32, sin_mode: str,
+                    deterministic: bool = False) -> np.ndarray:
     """Evaluate the 3-channel z/3 Gaussian field for sin_mode in ('adreno840', 'mali', 'ieee32', 'x7u_750')."""
     s = n_int.astype(np.float32) + np.float32(shift)
+    div = 3.0 if deterministic else np.float32(3)
     if sin_mode == "x7u_750":
-        a, b = _x7u_components(s[..., None] + np.float32([1, 2, 3, 100, 200, 300]))
-        return (a[..., :3] * b[..., 3:]) / np.float32(3)
+        a, b = _x7u_components(s[..., None] + np.float32([1, 2, 3, 100, 200, 300]), deterministic=deterministic)
+        return (a[..., :3] * b[..., 3:]) / div
     random = _random_fn_for_mode(sin_mode)
-    return np.stack([_pro_gauss(random(s + np.float32(i)),
-                                random(s + np.float32(100 * i))) / np.float32(3)
+    gauss = _det_gauss_f64 if deterministic else _pro_gauss
+    return np.stack([gauss(random(s + np.float32(i)),
+                           random(s + np.float32(100 * i))) / div
                      for i in (1, 2, 3)], axis=-1)
 
 
@@ -2318,14 +2716,15 @@ def _profile_for_frame_4gen(a: np.ndarray, shift: np.float32, choices: tuple,
     return None, None
 
 
-def _contiguous_gauss_gen(first: int, size: int, shift: np.float32, sin_mode: str) -> np.ndarray:
+def _contiguous_gauss_gen(first: int, size: int, shift: np.float32, sin_mode: str,
+                          deterministic: bool = False) -> np.ndarray:
     """Fast exact 3-channel z/3 generator for consecutive pixel indices, reusing repeated random calls."""
     n = np.arange(first, first + size + 301, dtype=np.int64)
     if sin_mode == "x7u_750":
-        return _rgb_field_mode(n[:size], shift, "x7u_750")
+        return _rgb_field_mode(n[:size], shift, "x7u_750", deterministic=deterministic)
     s = n.astype(np.float32) + np.float32(shift)
     if s[-1] >= 2**26 - 512:
-        return _rgb_field_mode(n[:size], shift, sin_mode)
+        return _rgb_field_mode(n[:size], shift, sin_mode, deterministic=deterministic)
     rnd = _random_fn_for_mode(sin_mode)
     if s[0] >= 2**23:
         origin = int(s[0])
@@ -2344,7 +2743,9 @@ def _contiguous_gauss_gen(first: int, size: int, shift: np.float32, sin_mode: st
             result = tab[d:d + size].copy()
             result[~valid] = rnd(u[~valid])
             return result
-    return np.stack([_pro_gauss(random_at(i), random_at(100 * i)) / np.float32(3)
+    gauss = _det_gauss_f64 if deterministic else _pro_gauss
+    div = 3.0 if deterministic else np.float32(3)
+    return np.stack([gauss(random_at(i), random_at(100 * i)) / div
                      for i in (1, 2, 3)], axis=-1)
 
 
@@ -2855,11 +3256,12 @@ def process_one(src: Path, dst: Path, use_adreno: bool, compress: bool = True):
             if profile is not None:
                 del orig
                 clean_u16 = _invert_profile_cfa(orig_u16, np.float32(0.0), profile, cfa, "x7u_750", is_x7u=True)
-                # Store exact residual against zero predictor so legacy --restore works bit-for-bit.
-                payload = _pack_recovery(orig_u16, clean_u16, np.float32(0.0), False,
-                                         np.zeros((2, 2)), np.zeros((2, 2)), field=None)
+                payload = _pack_recovery_v2(
+                    orig_u16, clean_u16, 1, "x7u_750", cfa, True, np.float32(0.0),
+                    (*profile.astype(np.float64), 0.0, 0.0),
+                )
                 write_compact_dng(src, dst, clean_u16, payload, compress=compress, verify=True)
-                print(f"    已保存 {dst}（{dst.stat().st_size / 1048576:.1f} MiB，含恢复数据）")
+                print(f"    已保存 {dst}（{dst.stat().st_size / 1048576:.1f} MiB，含恢复数据 {len(payload) / 1048576:.2f} MiB）")
                 return True
 
         print("    跳过：X7 Ultra 坐标或三通道噪声模型未通过实拍验证")
@@ -2888,11 +3290,12 @@ def process_one(src: Path, dst: Path, use_adreno: bool, compress: bool = True):
         if profile is not None:
             del orig
             clean_u16 = _invert_profile_cfa(orig_u16, shift_f32, profile, cfa, sin_mode, is_x7u=False)
-            shot = np.full((2, 2), float(profile[:3].mean()) / 256.0)
-            read = np.full((2, 2), float(profile[3:].mean()))
-            payload = _pack_recovery(orig_u16, clean_u16, shift_f32, use_adreno, shot, read, field=None)
+            payload = _pack_recovery_v2(
+                orig_u16, clean_u16, 1, sin_mode, cfa, False, shift_f32,
+                (*profile.astype(np.float64), 0.0, 0.0),
+            )
             write_compact_dng(src, dst, clean_u16, payload, compress=compress, verify=True)
-            print(f"    已保存 {dst}（{dst.stat().st_size / 1048576:.1f} MiB，含恢复数据）")
+            print(f"    已保存 {dst}（{dst.stat().st_size / 1048576:.1f} MiB，含恢复数据 {len(payload) / 1048576:.2f} MiB）")
             return True
 
     field = np.empty((H, W), dtype=np.float32)
@@ -2954,13 +3357,13 @@ def process_one(src: Path, dst: Path, use_adreno: bool, compress: bool = True):
         if changed:
             print(f"    限制了 {changed:,} 个近黑红点的抬升量")
 
-    # Keep the original version-1 recovery predictor, including for legacy readers.
-    if sin_mode in ("adreno840", "mali"):
-        field = None
-    payload = _pack_recovery(orig_u16, clean_u16, shift_f32, use_adreno, shot_2x2, read_2x2, field=field)
+    payload = _pack_recovery_v2(
+        orig_u16, clean_u16, 0, sin_mode, cfa, False, shift_f32,
+        (*shot_2x2.ravel(), *read_2x2.ravel()),
+    )
     write_compact_dng(src, dst, clean_u16, payload, compress=compress, verify=True)
     comp_label = "无损 JPEG" if compress else "未压缩"
-    print(f"    已保存：{dst}（{dst.stat().st_size / 1048576:.1f} MiB，{comp_label}，含恢复数据）")
+    print(f"    已保存：{dst}（{dst.stat().st_size / 1048576:.1f} MiB，{comp_label}，含恢复数据 {len(payload) / 1048576:.2f} MiB）")
     return True
 
 
