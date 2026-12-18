@@ -20,6 +20,53 @@ import numpy as np
 TWO_PI = np.float32(2.0 * math.pi)
 _WORKERS = min(os.cpu_count() or 4, 8)
 
+_USE_GPU = True
+_METAL_LIB = False  # False=unloaded, None=unavailable, CDLL=loaded
+_METAL_CFA_IDS = {"RGGB": 0, "GRBG": 1, "GBRG": 2, "BGGR": 3}
+
+
+def _get_metal_lib():
+    global _METAL_LIB
+    if not _USE_GPU:
+        return None
+    if _METAL_LIB is not False:
+        return _METAL_LIB
+    dylib = Path(__file__).resolve().with_name("librawmax_metal.dylib")
+    if not dylib.is_file():
+        _METAL_LIB = None
+        return None
+    try:
+        lib = ctypes.CDLL(str(dylib))
+        lib.rm_metal_init.restype = ctypes.c_int
+        lib.rm_metal_backend_name.restype = ctypes.c_char_p
+        lib.rm_adreno840_random.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64]
+        lib.rm_adreno840_random.restype = ctypes.c_int
+        lib.rm_adreno840_noise_mean.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64]
+        lib.rm_adreno840_noise_mean.restype = ctypes.c_int
+        lib.rm_batch_shift_corr.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32,
+            ctypes.c_float, ctypes.c_void_p,
+        ]
+        lib.rm_batch_shift_corr.restype = ctypes.c_int
+        lib.rm_camera_rgb_cfa.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        ]
+        lib.rm_camera_rgb_cfa.restype = ctypes.c_int
+        lib.rm_invert_bayer_adreno840.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_void_p, ctypes.c_int32,
+        ]
+        lib.rm_invert_bayer_adreno840.restype = ctypes.c_int
+        if lib.rm_metal_init() > 0:
+            _METAL_LIB = lib
+            return lib
+    except Exception:
+        pass
+    _METAL_LIB = None
+    return None
+
 
 def _fract_f32(x: np.ndarray) -> np.ndarray:
     f = x - np.floor(x)
@@ -153,6 +200,12 @@ def _pro_random_840(x):
     x = np.asarray(x, dtype=np.float32)
     hi = x >= np.float32(2**26)
     if not np.any(hi):
+        lib = _get_metal_lib() if x.size >= 4096 else None
+        if lib is not None:
+            xc = np.ascontiguousarray(x, dtype=np.float32)
+            out = np.empty_like(xc)
+            if lib.rm_adreno840_random(xc.ctypes.data, out.ctypes.data, xc.size):
+                return out
         s = _adreno840_sin_f32(x)
         y = _fract_f32(np.float32(10000.0) * s)
         y = _fract_f32(np.float32(100.0) * y)
@@ -274,6 +327,13 @@ def _pro_random_mali(x: np.ndarray) -> np.ndarray:
 
 def _adreno_noise_s(s: np.ndarray, random=_pro_random_adreno) -> np.ndarray:
     s = np.asarray(s, dtype=np.float32)
+    if random is _pro_random_840 and s.size >= 4096 and float(np.max(s)) < float(2**26 - 512):
+        lib = _get_metal_lib()
+        if lib is not None:
+            sc = np.ascontiguousarray(s, dtype=np.float32)
+            out = np.empty_like(sc)
+            if lib.rm_adreno840_noise_mean(sc.ctypes.data, out.ctypes.data, sc.size):
+                return out
     g0 = _pro_gauss(random(s + np.float32(1.0)), random(s + np.float32(100.0)))
     g1 = _pro_gauss(random(s + np.float32(2.0)), random(s + np.float32(200.0)))
     g2 = _pro_gauss(random(s + np.float32(3.0)), random(s + np.float32(300.0)))
@@ -310,9 +370,9 @@ def _is_find_x9_ultra(path: Path):
 
     if make not in ("oppo", ""):
         return False
-    if model in ("oppo find x9 ultra", "find x9 ultra", "pma110"):
+    if model in ("oppo find x9 ultra", "find x9 ultra", "pma110", "pma120"):
         return True
-    return not model and unique in ("oppo find x9 ultra", "find x9 ultra", "pma110", "pma110-oppo-oppo")
+    return not model and unique in ("oppo find x9 ultra", "find x9 ultra", "pma110", "pma110-oppo-oppo", "pma120", "pma120-oppo-oppo")
 
 
 def decode_dng_raw(path: Path, expected_w: int, expected_h: int) -> np.ndarray:
@@ -820,7 +880,7 @@ def _recovery_fields_v2(data, clean):
     if (magic != _VERSION_MAGIC_V2 or version != 2 or predictor not in (0, 1)
             or sin_id >= len(_SIN_MODES_V2) or cfa_id >= len(_CFA_PATTERNS_V2)
             or (flags & ~1) or codec not in (0, 1) or reserved
-            or w < 4 or w % 4 or h < 2 or h % 2 or w * h > _MAX_PIXELS
+            or w < 4 or w % 2 or h < 2 or h % 2 or w * h > _MAX_PIXELS
             or clean.shape != (h, w)):
         raise ValueError("恢复数据的版本或图像尺寸不受支持")
     is_x7u = bool(flags & 1)
@@ -863,7 +923,7 @@ def _recovery_fields(data, clean):
         raise ValueError("恢复数据未通过 SHA-256 校验")
     magic, version, adreno, width, reserved, w, h, shift, msize, vsize, *p = _HEADER.unpack_from(data, len(_OWNER))
     if (magic != _VERSION_MAGIC or version != 1 or adreno not in (0, 1) or width not in (1, 2, 4)
-            or reserved or w < 4 or w % 4 or h < 2 or h % 2 or w * h > _MAX_PIXELS
+            or reserved or w < 4 or w % 2 or h < 2 or h % 2 or w * h > _MAX_PIXELS
             or clean.shape != (h, w)):
         raise ValueError("恢复数据的版本或图像尺寸不受支持")
     _check_predictor(shift, p[:8])
@@ -1368,19 +1428,23 @@ def detect_exact_shift(orig: np.ndarray, noise_fn=None) -> tuple:
     H, W = orig.shape
     shifts = []
     corrs = []
-    if H * W < 20_000_000:
-        # 12MP frames stay below 2**24; start the robust coarse search from shift 0.
+    if H * W < (1 << 23) + 32 * W:
         return 0.0, 1.0, [0, 0, 0], [0.0, 0.0, 0.0]
     band_specs = [
-        (1, 1400, 1528, range(0, 104, 1)),
-        (2, 2600, 2728, range(0, 104, 2)),
-        (4, 4600, 4728, range(0, 104, 4)),
+        (1, 23, range(0, 104, 1)),
+        (2, 24, range(0, 104, 2)),
+        (4, 25, range(0, 104, 4)),
     ]
-    for pitch, y0, y1, q_range in band_specs:
-        if y1 >= H:
+    for pitch, oct_e, q_range in band_specs:
+        lo_y = (1 << oct_e) // W + 2
+        hi_y = min(H - 2, (1 << (oct_e + 1)) // W - 2)
+        if hi_y - lo_y < 32:
             shifts.append(0)
             corrs.append(0.0)
             continue
+        win = min(128, hi_y - lo_y)
+        y0 = (lo_y + hi_y - win) // 2
+        y1 = y0 + win
         x0 = max(0, (W - 4096) // 2)
         x1 = min(W, x0 + 4096)
         patch = orig[y0:y1, x0:x1].astype(np.float32)
@@ -1408,22 +1472,40 @@ def detect_exact_shift(orig: np.ndarray, noise_fn=None) -> tuple:
             coarse_df = coarse_field[2:, :] - coarse_field[:-2, :]
             col = n_grid[0].astype(np.int64) - left[0, 0]
 
-        def _eval_q(q):
-            if not slide:
-                shifted = (n_grid + np.float32(q)).astype(np.int64)
-                f = coarse_field[row_index, shifted - left]
-                df = f[2:, :] - f[:-2, :]
-            elif ulp == 1:
-                df = coarse_df[:, q:q + x1 - x0]
-            else:
-                df = np.take(coarse_df, col + q, axis=1)
-            return q, float(np.sum(dy * df, dtype=np.float64) / (dy_norm * (math.sqrt(float(np.sum(df * df, dtype=np.float64))) + 1e-8)))
+        q_results = None
+        if slide:
+            lib = _get_metal_lib()
+            if lib is not None:
+                dy_c = np.ascontiguousarray(dy, dtype=np.float32)
+                df_c = np.ascontiguousarray(coarse_df, dtype=np.float32)
+                col_c = np.ascontiguousarray(col, dtype=np.int32)
+                qs_c = np.ascontiguousarray(list(q_range), dtype=np.int32)
+                out_c = np.empty(qs_c.size, dtype=np.float32)
+                if lib.rm_batch_shift_corr(
+                    dy_c.ctypes.data, df_c.ctypes.data, col_c.ctypes.data,
+                    dy_c.shape[0], dy_c.shape[1], df_c.shape[1],
+                    qs_c.ctypes.data, qs_c.size, 1 if ulp == 1 else 0,
+                    ctypes.c_float(float(dy_norm)), out_c.ctypes.data,
+                ):
+                    q_results = [(int(q), float(r)) for q, r in zip(qs_c, out_c)]
 
-        if _WORKERS > 1:
-            with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
-                q_results = list(pool.map(_eval_q, q_range))
-        else:
-            q_results = [_eval_q(q) for q in q_range]
+        if q_results is None:
+            def _eval_q(q):
+                if not slide:
+                    shifted = (n_grid + np.float32(q)).astype(np.int64)
+                    f = coarse_field[row_index, shifted - left]
+                    df = f[2:, :] - f[:-2, :]
+                elif ulp == 1:
+                    df = coarse_df[:, q:q + x1 - x0]
+                else:
+                    df = np.take(coarse_df, col + q, axis=1)
+                return q, float(np.sum(dy * df, dtype=np.float64) / (dy_norm * (math.sqrt(float(np.sum(df * df, dtype=np.float64))) + 1e-8)))
+
+            if _WORKERS > 1:
+                with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
+                    q_results = list(pool.map(_eval_q, q_range))
+            else:
+                q_results = [_eval_q(q) for q in q_range]
         best_q, best_r = 0, -1.0
         for q, r in q_results:
             if r > best_r:
@@ -1431,10 +1513,15 @@ def detect_exact_shift(orig: np.ndarray, noise_fn=None) -> tuple:
         shifts.append(best_q)
         corrs.append(best_r)
 
-    s_est = float(shifts[0])
+    if corrs[0] >= 0.08:
+        s_est = float(shifts[0])
+    elif corrs[1] >= 0.08:
+        s_est = float(shifts[1])
+    elif corrs[2] >= 0.08:
+        s_est = float(shifts[2])
+    else:
+        return float(shifts[0]), 1.0, shifts, corrs
     fine_ulp = 1.0
-    if max(corrs[1], corrs[2]) < 0.08:
-        return s_est, fine_ulp, shifts, corrs
 
 
     for e in range(22, 14, -1):
@@ -1474,8 +1561,9 @@ def detect_exact_shift(orig: np.ndarray, noise_fn=None) -> tuple:
             break
 
 
-    if fine_ulp <= 0.005 and H >= 8 and W >= 4096:
-        flat_top = orig[:8, :].ravel()
+    top_rows = min(H, max(8, (32768 + W - 1) // W))
+    if fine_ulp <= 0.005 and top_rows * W >= 32768:
+        flat_top = orig[:top_rows, :].ravel()
 
         n_chk = np.arange(16384, 32768, dtype=np.int64).astype(np.float32)
         seg_chk = flat_top[16384:32768]
@@ -1533,7 +1621,10 @@ def decide_use_adreno(orig: np.ndarray, shift_f32: np.float32) -> tuple:
 
     H, W = orig.shape
     gains = []
-    for y0 in (512, 1400, 2240, 3220, 4900):
+    y_bands = (512, 1400, 2240, 3220, 4900) if H >= 5000 else tuple(
+        sorted({int(round(H * frac)) for frac in (0.10, 0.25, 0.45, 0.65, 0.85) if 16 <= int(round(H * frac)) <= H - 66})
+    )
+    for y0 in y_bands:
         if y0 + 64 >= H:
             continue
         x0 = max(0, (W - 2048) // 2)
@@ -1894,7 +1985,7 @@ def _detect_oppo_gen(path: Path) -> str:
     if make not in ("oppo", ""):
         return "OTHER"
     hay = f"{model} | {unique}"
-    if "find x9 ultra" in hay or "pma110" in hay:
+    if "find x9 ultra" in hay or "pma110" in hay or "pma120" in hay:
         return "X9U"
     if "find x8 ultra" in hay or "pkj110" in hay:
         return "X8U"
@@ -1953,7 +2044,7 @@ def _lens_candidates_4gen(path: Path, gen: str) -> tuple:
     return ()
 
 
-# Validated Find X7 Ultra width -> (internal row stride, horizontal offset, row offset).
+# Validated Find X7 Ultra width -> (internal row stride, horizontal offset); both use y + 60.
 _X7U_LAYOUTS = {8192: (8358, 82, 60), 6144: (8378, 1046, 60), 4096: (4180, 40, 28)}
 
 
@@ -2221,7 +2312,11 @@ def _detect_shift_robust(orig: np.ndarray, use_840_hint: bool = False, sin_mode:
     noise_fn = _noise_fn_for_mode(mode)
     s_est, fine_ulp, shifts, corrs = detect_exact_shift(orig, noise_fn=noise_fn)
     H, W = orig.shape
-    need_coarse = max(corrs[1], corrs[2]) < 0.08 or (corrs[0] < 0.10 and max(corrs[1], corrs[2]) >= 0.08)
+    has_24 = H * W >= (1 << 24) + 32 * W
+    need_coarse = (
+        (max(corrs[1], corrs[2]) < 0.08 or (corrs[0] < 0.10 and max(corrs[1], corrs[2]) >= 0.08))
+        if has_24 else (corrs[0] < 0.10)
+    )
     need_fine = fine_ulp > 0.005
     if not need_coarse and not need_fine:
         return s_est, fine_ulp, shifts, corrs
@@ -2263,41 +2358,66 @@ def _detect_shift_robust(orig: np.ndarray, use_840_hint: bool = False, sin_mode:
         sx_coarse = 2 if H * W < (1 << 24) else 4
         res23 = corr_band_2d(1 << 23, min(1 << 24, H * W), [float(q) for q in range(0, 104)], max_rows=80, stride_x=sx_coarse)
         if res23 is None:
-            return s_est, fine_ulp, shifts, corrs
-        res23.sort(key=lambda x: x[1], reverse=True)
-        top_q, top_r = res23[0]
-        gap23 = top_r - res23[1][1]
-        if top_r < 0.04 or gap23 < 0.02:
-            res24 = corr_band_2d(1 << 24, 1 << 25, [float(q) for q in range(0, 104, 2)], max_rows=64, stride_x=4)
-            if res24 is None:
+            res22 = corr_band_2d(1 << 22, min(1 << 23, H * W), [0.5 * k for k in range(0, 208)], max_rows=80, stride_x=2)
+            if res22 is None:
                 return s_est, fine_ulp, shifts, corrs
-            res24.sort(key=lambda x: x[1], reverse=True)
-            if res24[0][1] < 0.04 or (res24[0][1] - res24[1][1]) < 0.02:
+            res22.sort(key=lambda x: x[1], reverse=True)
+            top_q, top_r = res22[0]
+            gap22 = top_r - res22[1][1]
+            if top_r < 0.04 or gap22 < 0.02:
                 return s_est, fine_ulp, shifts, corrs
-            s_est = res24[0][0]
-            corrs = [corrs[0], max(corrs[1], res24[0][1]), corrs[2]]
-        else:
-            cands24 = sorted({float(int(top_q) + d) for d in (-2, 0, 2) if 0 <= int(top_q) + d <= 104})
-            res24_chk = corr_band_2d(1 << 24, 1 << 25, cands24 + [float((int(top_q) + 37) % 104)], max_rows=64, stride_x=4)
-            r24_best = max(res24_chk[:-1], key=lambda x: x[1])[1] if res24_chk else 0.0
-            r24_ctrl = res24_chk[-1][1] if res24_chk else 0.0
-            if top_r < 0.08 and (r24_best - r24_ctrl) < 0.02:
+            cands21 = sorted({float(top_q + 0.25 * d) for d in (-1, 0, 1) if 0.0 <= top_q + 0.25 * d <= 104.0})
+            res21_chk = corr_band_2d(1 << 21, 1 << 22, cands21 + [float((top_q + 37.0) % 104.0)], max_rows=64, stride_x=2)
+            r21_best = max(res21_chk[:-1], key=lambda x: x[1])[1] if res21_chk else 0.0
+            r21_ctrl = res21_chk[-1][1] if res21_chk else 0.0
+            if top_r < 0.08 and (r21_best - r21_ctrl) < 0.02:
                 return s_est, fine_ulp, shifts, corrs
             s_est = top_q
-            shifts = [int(top_q), shifts[1], shifts[2]]
-            corrs = [max(corrs[0], top_r), max(corrs[1], r24_best), corrs[2]]
-        fine_ulp = 1.0
+            shifts = [int(round(top_q)), shifts[1], shifts[2]]
+            corrs = [max(corrs[0], top_r), max(corrs[1], r21_best), corrs[2]]
+            fine_ulp = 0.5
+        else:
+            res23.sort(key=lambda x: x[1], reverse=True)
+            top_q, top_r = res23[0]
+            gap23 = top_r - res23[1][1]
+            if top_r < 0.04 or gap23 < 0.02:
+                res24 = corr_band_2d(1 << 24, 1 << 25, [float(q) for q in range(0, 104, 2)], max_rows=64, stride_x=4)
+                if res24 is None:
+                    return s_est, fine_ulp, shifts, corrs
+                res24.sort(key=lambda x: x[1], reverse=True)
+                if res24[0][1] < 0.04 or (res24[0][1] - res24[1][1]) < 0.02:
+                    return s_est, fine_ulp, shifts, corrs
+                s_est = res24[0][0]
+                corrs = [corrs[0], max(corrs[1], res24[0][1]), corrs[2]]
+            else:
+                cands24 = sorted({float(int(top_q) + d) for d in (-2, 0, 2) if 0 <= int(top_q) + d <= 104})
+                res24_chk = corr_band_2d(1 << 24, 1 << 25, cands24 + [float((int(top_q) + 37) % 104)], max_rows=64, stride_x=4)
+                if res24_chk is not None:
+                    r_chk_best = max(res24_chk[:-1], key=lambda x: x[1])[1]
+                    r_chk_ctrl = res24_chk[-1][1]
+                else:
+                    cands22 = sorted({float(top_q + 0.5 * d) for d in (-1, 0, 1) if 0.0 <= top_q + 0.5 * d <= 104.0})
+                    res22_chk = corr_band_2d(1 << 22, 1 << 23, cands22 + [float((top_q + 37.0) % 104.0)], max_rows=64, stride_x=2)
+                    r_chk_best = max(res22_chk[:-1], key=lambda x: x[1])[1] if res22_chk else 0.0
+                    r_chk_ctrl = res22_chk[-1][1] if res22_chk else 0.0
+                if top_r < 0.08 and (r_chk_best - r_chk_ctrl) < 0.02:
+                    return s_est, fine_ulp, shifts, corrs
+                s_est = top_q
+                shifts = [int(top_q), shifts[1], shifts[2]]
+                corrs = [max(corrs[0], top_r), max(corrs[1], r_chk_best), corrs[2]]
+            fine_ulp = 1.0
     else:
         int_cands = sorted({float(s + d) for s, rad in ((shifts[0], 1), (shifts[1], 2), (shifts[2], 3))
                             for d in range(-rad, rad + 1) if 0 <= s + d <= 104})
-        res23 = corr_band_2d(1 << 23, 1 << 24, int_cands, max_rows=64, stride_x=4)
+        res23 = corr_band_2d(1 << 23, min(1 << 24, H * W), int_cands, max_rows=64, stride_x=4)
         if res23:
             res23.sort(key=lambda x: x[1], reverse=True)
             if res23[0][1] > 0.03 and (len(res23) < 2 or res23[0][1] - res23[1][1] > 0.01):
                 s_est = res23[0][0]
                 fine_ulp = 1.0
 
-    for e in range(22, 14, -1):
+    e_start = 21 if fine_ulp <= 0.5 else 22
+    for e in range(e_start, 14, -1):
         ulp = float(2.0 ** (e - 23))
         cands = [float(np.float32(s_est + k * ulp)) for k in (-2, -1, 0, 1, 2)]
         res = corr_band_2d(1 << e, 1 << (e + 1), cands, max_rows=80, stride_x=(2 if e >= 18 else 1))
@@ -2310,8 +2430,9 @@ def _detect_shift_robust(orig: np.ndarray, use_840_hint: bool = False, sin_mode:
         else:
             break
 
-    if fine_ulp <= 0.01 and H >= 16 and W >= 2048:
-        flat_top = orig[:16, :].ravel()
+    top_rows = min(H, max(16, (32768 + W - 1) // W))
+    if fine_ulp <= 0.01 and top_rows * W >= 32768:
+        flat_top = orig[:top_rows, :].ravel()
         for e in range(14, 4, -1):
             ulp = float(2.0 ** (e - 23))
             n0, n1 = 1 << e, 1 << (e + 1)
@@ -2358,7 +2479,8 @@ def _compare_sin_models(orig: np.ndarray, cand_mode: str, cand_shift: np.float32
     ref_f32 = cand_f32 if ref_shift is None else np.float32(ref_shift)
     cand_fn = _noise_fn_for_mode(cand_mode)
     ref_fn = _noise_fn_for_mode(ref_mode)
-    for e in (22, 23, 24):
+    octaves = (21, 22, 23, 24) if H * W < (1 << 24) else (22, 23, 24)
+    for e in octaves:
         y_lo = max(0, (1 << e) // W + 2)
         y_hi = min(H - 2, (1 << (e + 1)) // W - 2)
         if y_hi - y_lo < 8:
@@ -2487,7 +2609,7 @@ def _select_phase_model(orig: np.ndarray, prefer_840: bool, allow_other_840: boo
 def _verify_x7u_phase(orig: np.ndarray) -> tuple:
     """Confirm the candidate X7U geometry against a shifted negative control."""
     H, W = orig.shape
-    if (H, W) not in ((6144, 8192), (6144, 6144), (3072, 4096)):
+    if W not in _X7U_LAYOUTS or H not in (6144, 3072):
         return False, 0.0
     corrs = []
     bands_y = (200, 1400, 4800) if H == 6144 else (200, 1200, 2400)
@@ -2529,15 +2651,20 @@ def _witnesses_cfa(a: np.ndarray, shift: np.float32, cfa: str, sin_mode: str,
     h, w = a.shape
     st = w if stride is None else stride
     # Cover upper, mid, and lower bands while keeping the RGB proxy 4-8 rows away from the tested pair.
-    ranges = [(96, min(504, h - 20)), (548, min(1004, h - 20)),
-              (h // 3 + 16, h * 7 // 16 - 20), (h * 7 // 16 + 20, h * 13 // 24 - 12),
-              (h * 2 // 3 + 16, h * 3 // 4 - 20), (h * 3 // 4 + 20, h - 96)]
+    if h >= 2200:
+        ranges = [(96, min(504, h - 20)), (548, min(1004, h - 20)),
+                  (h // 3 + 16, h * 7 // 16 - 20), (h * 7 // 16 + 20, h * 13 // 24 - 12),
+                  (h * 2 // 3 + 16, h * 3 // 4 - 20), (h * 3 // 4 + 20, h - 96)]
+    else:
+        margin = max(16, min(64, h // 24))
+        step = (h - 2 * margin) // 6
+        ranges = [(margin + b * step, margin + (b + 1) * step - 16) for b in range(6)]
     rng = np.random.default_rng(983)
     y_parts, x_parts, folds = [], [], []
     for band, (lo, hi) in enumerate(ranges):
         if hi - lo < 16:
             continue
-        sy_w, sx_w = (4, 9) if h * w < 20_000_000 else (7, 15)
+        sy_w, sx_w = (3, 7) if h * w < 10_000_000 else ((4, 9) if h * w < 20_000_000 else (7, 15))
         yy, xx = np.meshgrid(np.arange(lo, hi, sy_w), np.arange(8, w - 16, sx_w), indexing="ij")
         y_parts.append(yy.ravel())
         x_parts.append(xx.ravel() + rng.integers(0, sx_w, xx.size))
@@ -2758,6 +2885,13 @@ def _contiguous_gauss_gen(first: int, size: int, shift: np.float32, sin_mode: st
 def _camera_rgb_cfa(plane: np.ndarray, cfa: str) -> np.ndarray:
     """Edge-directed RGB proxy for any 2x2 Bayer CFA (RGGB/GBRG/GRBG/BGGR), used only for noise amplitude."""
     h, w = plane.shape
+    if h * w >= 65536 and cfa in _METAL_CFA_IDS:
+        lib = _get_metal_lib()
+        if lib is not None:
+            pc = np.ascontiguousarray(plane, dtype=np.float32)
+            out = np.empty((h, w, 3), dtype=np.float32)
+            if lib.rm_camera_rgb_cfa(pc.ctypes.data, out.ctypes.data, h, w, _METAL_CFA_IDS[cfa]):
+                return out
     out = np.empty((h, w, 3), dtype=np.float32)
     p = np.pad(plane, 2, mode="reflect")
     c = p[2:-2, 2:-2]
@@ -2896,22 +3030,23 @@ def _inverse_strip_cfa(raw: np.ndarray, field: np.ndarray, p: np.ndarray, cfa: s
     delta = (rgb[..., 0] + rgb[..., 1]) + rgb[..., 2]
     current = np.clip(observed - delta, 0, 65535)
 
-    rgb = _camera_rgb_cfa(current, cfa)
-    rgb *= p[:3] / np.float32(256)
-    rgb += p[3:]
+    rgb = _camera_rgb_cfa(current, cfa).astype(np.float64)
+    rgb *= p[:3].astype(np.float64) / 256.0
+    rgb += p[3:].astype(np.float64)
+    np.maximum(rgb, 0.0, out=rgb)
     np.sqrt(rgb, out=rgb)
     rgb *= field
-    out = np.empty_like(observed)
+    out = np.empty(raw.shape, dtype=np.float64)
     lower = np.ones(raw.shape, dtype=np.uint16) if return_intervals else None
     upper = np.zeros(raw.shape, dtype=np.uint16) if return_intervals else None
     for idx, ch in enumerate(cfa):
         c0 = "RGB".index(ch)
         sl = np.s_[idx // 2::2, idx % 2::2]
         others = [j for j in range(3) if j != c0]
-        d_other = rgb[sl][..., others[0]].astype(np.float64) + rgb[sl][..., others[1]]
+        d_other = rgb[sl][..., others[0]] + rgb[sl][..., others[1]]
         g0 = field[sl][..., c0]
         a0, b0 = float(p[c0]) / 256.0, float(p[3 + c0])
-        out[sl] = _solve_own_quad(observed[sl] - d_other, g0, a0, b0, prior=current[sl])
+        out[sl] = _solve_own_quad(observed[sl].astype(np.float64) - d_other, g0, a0, b0, prior=current[sl])
         if return_intervals:
             zero = raw[sl] == 0
             if np.any(zero):
@@ -2921,8 +3056,8 @@ def _inverse_strip_cfa(raw: np.ndarray, field: np.ndarray, p: np.ndarray, cfa: s
                 feasible = lo <= hi
                 initial = out[sl][zero]
                 out[sl][zero] = np.where(feasible, np.clip(np.rint(initial), lo, hi), initial)
-    out[raw == 65535] = 65535
-    clean = np.rint(out).astype(np.uint16)
+    out[raw == 65535] = 65535.0
+    clean = np.rint(np.clip(out, 0.0, 65535.0)).astype(np.uint16)
     if return_intervals:
         return clean, (lower, upper)
     return clean
@@ -3143,28 +3278,42 @@ def _invert_profile_cfa(orig: np.ndarray, shift: np.float32, p: np.ndarray,
     clean = np.empty_like(orig)
     has_zero = bool(np.any(orig == 0))
     intervals = (np.ones((h, w), dtype=np.uint16), np.zeros((h, w), dtype=np.uint16)) if has_zero else None
-    # Two edge-directed passes depend on radius 6; an even 6-row halo keeps strip outputs bit-exact.
-    def block(y):
-        end = min(y + 96, h)
-        lo, hi = max(y - 6, 0), min(h, end + 6)
-        if is_x7u:
-            f = _strip_gauss_x7u(lo, hi, w)
+    used_native = False
+    if sin_mode == "adreno840" and not is_x7u and cfa in _METAL_CFA_IDS and h * w < (1 << 26) - 512:
+        lib = _get_metal_lib()
+        if lib is not None:
+            orig_c = np.ascontiguousarray(orig, dtype=np.uint16)
+            p6 = np.ascontiguousarray(p[:6], dtype=np.float32)
+            lo_ptr = intervals[0].ctypes.data if has_zero else 0
+            hi_ptr = intervals[1].ctypes.data if has_zero else 0
+            if lib.rm_invert_bayer_adreno840(
+                orig_c.ctypes.data, clean.ctypes.data, lo_ptr, hi_ptr,
+                h, w, ctypes.c_float(float(shift)), p6.ctypes.data, _METAL_CFA_IDS[cfa],
+            ):
+                used_native = True
+    if not used_native:
+        # Two edge-directed passes depend on radius 6; an even 6-row halo keeps strip outputs bit-exact.
+        def block(y):
+            end = min(y + 96, h)
+            lo, hi = max(y - 6, 0), min(h, end + 6)
+            if is_x7u:
+                f = _strip_gauss_x7u(lo, hi, w, deterministic=True).astype(np.float32)
+            else:
+                f = _contiguous_gauss_gen(lo * w, (hi - lo) * w, shift, sin_mode, deterministic=True).astype(np.float32).reshape(hi - lo, w, 3)
+            if has_zero:
+                out, local = _inverse_strip_cfa(orig[lo:hi], f, p, cfa, return_intervals=True)
+                clean[y:end] = out[y - lo:end - lo]
+                for dest, source in zip(intervals, local):
+                    dest[y:end] = source[y - lo:end - lo]
+            else:
+                out = _inverse_strip_cfa(orig[lo:hi], f, p, cfa)
+                clean[y:end] = out[y - lo:end - lo]
+        if _WORKERS > 1:
+            with ThreadPoolExecutor(max_workers=min(4, _WORKERS)) as pool:
+                list(pool.map(block, range(0, h, 96)))
         else:
-            f = _contiguous_gauss_gen(lo * w, (hi - lo) * w, shift, sin_mode).reshape(hi - lo, w, 3)
-        if has_zero:
-            out, local = _inverse_strip_cfa(orig[lo:hi], f, p, cfa, return_intervals=True)
-            clean[y:end] = out[y - lo:end - lo]
-            for dest, source in zip(intervals, local):
-                dest[y:end] = source[y - lo:end - lo]
-        else:
-            out = _inverse_strip_cfa(orig[lo:hi], f, p, cfa)
-            clean[y:end] = out[y - lo:end - lo]
-    if _WORKERS > 1:
-        with ThreadPoolExecutor(max_workers=min(4, _WORKERS)) as pool:
-            list(pool.map(block, range(0, h, 96)))
-    else:
-        for y in range(0, h, 96):
-            block(y)
+            for y in range(0, h, 96):
+                block(y)
     counts = _restore_floor_cfa(orig, clean, cfa, intervals=intervals)
     if sum(counts):
         print(f"    截黑点约束更新 {cfa} 各 {counts} 个")
@@ -3240,7 +3389,7 @@ def process_one(src: Path, dst: Path, use_adreno: bool, compress: bool = True):
     print(f"\n处理：{src.name}")
     _read_private(src)
     W, H, cfa, _, _ = parse_dng_geometry(src)
-    if W % 4 != 0 or H % 2 != 0 or not 8_500_000 <= W * H <= _MAX_PIXELS:
+    if W % 2 != 0 or H % 2 != 0 or not 2_000_000 <= W * H <= _MAX_PIXELS:
         print(f"    跳过：不支持 {W} × {H} 的图像")
         return False
 
@@ -3380,7 +3529,13 @@ def main():
     parser.add_argument("--standard-sin", action="store_true", help="强制使用标准 IEEE float32 正弦模型")
     parser.add_argument("--uncompressed", action="store_true", help="写出未压缩的 16 位 DNG（新写出的像素默认用无损 JPEG）")
     parser.add_argument("--restore", action="store_true", help="从 DNGPrivateData 像素级恢复原始 16 位 Bayer 数据（不再冗余保留原图字节）")
+    parser.add_argument("--no-gpu", action="store_true", help="禁用 Metal GPU / 原生动态库加速，回退到纯 Python NumPy")
     args = parser.parse_args()
+    if args.no_gpu:
+        global _USE_GPU
+        _USE_GPU = False
+    elif (lib := _get_metal_lib()) is not None:
+        print(f"加速后端：{lib.rm_metal_backend_name().decode()}")
     if args.restore and args.uncompressed:
         parser.error("--restore 不能与 --uncompressed 同时使用")
 
