@@ -1368,6 +1368,9 @@ def detect_exact_shift(orig: np.ndarray, noise_fn=None) -> tuple:
     H, W = orig.shape
     shifts = []
     corrs = []
+    if H * W < 20_000_000:
+        # 12MP frames stay below 2**24; start the robust coarse search from shift 0.
+        return 0.0, 1.0, [0, 0, 0], [0.0, 0.0, 0.0]
     band_specs = [
         (1, 1400, 1528, range(0, 104, 1)),
         (2, 2600, 2728, range(0, 104, 2)),
@@ -1950,14 +1953,14 @@ def _lens_candidates_4gen(path: Path, gen: str) -> tuple:
     return ()
 
 
-# Validated Find X7 Ultra width -> (internal row stride, horizontal offset); both use y + 60.
-_X7U_LAYOUTS = {8192: (8358, 82), 6144: (8378, 1046)}
+# Validated Find X7 Ultra width -> (internal row stride, horizontal offset, row offset).
+_X7U_LAYOUTS = {8192: (8358, 82, 60), 6144: (8378, 1046, 60), 4096: (4180, 40, 28)}
 
 
 def _x7u_index(y, x, width):
-    stride, left = _X7U_LAYOUTS[width]
+    stride, left, top = _X7U_LAYOUTS[width]
     # Rounding the row product before adding x matters past 2**25.
-    row = np.asarray((y + 60) * stride, dtype=np.float32)
+    row = np.asarray((y + top) * stride, dtype=np.float32)
     return row + np.asarray(x + left, dtype=np.float32)
 
 
@@ -2257,7 +2260,8 @@ def _detect_shift_robust(orig: np.ndarray, use_840_hint: bool = False, sin_mode:
         return out
 
     if need_coarse:
-        res23 = corr_band_2d(1 << 23, 1 << 24, [float(q) for q in range(0, 104)], max_rows=64, stride_x=4)
+        sx_coarse = 2 if H * W < (1 << 24) else 4
+        res23 = corr_band_2d(1 << 23, min(1 << 24, H * W), [float(q) for q in range(0, 104)], max_rows=80, stride_x=sx_coarse)
         if res23 is None:
             return s_est, fine_ulp, shifts, corrs
         res23.sort(key=lambda x: x[1], reverse=True)
@@ -2306,8 +2310,8 @@ def _detect_shift_robust(orig: np.ndarray, use_840_hint: bool = False, sin_mode:
         else:
             break
 
-    if fine_ulp <= 0.01 and H >= 8 and W >= 4096:
-        flat_top = orig[:8, :].ravel()
+    if fine_ulp <= 0.01 and H >= 16 and W >= 2048:
+        flat_top = orig[:16, :].ravel()
         for e in range(14, 4, -1):
             ulp = float(2.0 ** (e - 23))
             n0, n1 = 1 << e, 1 << (e + 1)
@@ -2483,10 +2487,11 @@ def _select_phase_model(orig: np.ndarray, prefer_840: bool, allow_other_840: boo
 def _verify_x7u_phase(orig: np.ndarray) -> tuple:
     """Confirm the candidate X7U geometry against a shifted negative control."""
     H, W = orig.shape
-    if W not in _X7U_LAYOUTS or H != 6144:
+    if (H, W) not in ((6144, 8192), (6144, 6144), (3072, 4096)):
         return False, 0.0
     corrs = []
-    for y0 in (200, 1400, 4800):
+    bands_y = (200, 1400, 4800) if H == 6144 else (200, 1200, 2400)
+    for y0 in bands_y:
         p0 = orig[y0:y0 + 128:2, ::4]
         p2 = orig[y0 + 2:y0 + 130:2, ::4]
         dy = p2 - p0
@@ -2532,9 +2537,10 @@ def _witnesses_cfa(a: np.ndarray, shift: np.float32, cfa: str, sin_mode: str,
     for band, (lo, hi) in enumerate(ranges):
         if hi - lo < 16:
             continue
-        yy, xx = np.meshgrid(np.arange(lo, hi, 7), np.arange(8, w - 16, 15), indexing="ij")
+        sy_w, sx_w = (4, 9) if h * w < 20_000_000 else (7, 15)
+        yy, xx = np.meshgrid(np.arange(lo, hi, sy_w), np.arange(8, w - 16, sx_w), indexing="ij")
         y_parts.append(yy.ravel())
-        x_parts.append(xx.ravel() + rng.integers(0, 15, xx.size))
+        x_parts.append(xx.ravel() + rng.integers(0, sx_w, xx.size))
         folds.append(np.full(yy.size, band % 2, dtype=bool))
     if not y_parts:
         return None
@@ -3234,7 +3240,7 @@ def process_one(src: Path, dst: Path, use_adreno: bool, compress: bool = True):
     print(f"\n处理：{src.name}")
     _read_private(src)
     W, H, cfa, _, _ = parse_dng_geometry(src)
-    if W % 4 != 0 or H % 2 != 0 or not 30_000_000 <= W * H <= _MAX_PIXELS:
+    if W % 4 != 0 or H % 2 != 0 or not 8_500_000 <= W * H <= _MAX_PIXELS:
         print(f"    跳过：不支持 {W} × {H} 的图像")
         return False
 

@@ -18,6 +18,27 @@ class NoiseModelTests(unittest.TestCase):
                 actual = raw._x7u_index(y, np.arange(len(expected)), width)
                 np.testing.assert_array_equal(actual, expected)
 
+    def test_x7u_12mp_index_layout(self):
+        self.assertEqual(float(raw._x7u_index(0, 0, 4096)), 117080)
+        self.assertEqual(float(raw._x7u_index(3071, 4095, 4096)), 12957955)
+        y = np.arange(3072)
+        expected = ((y + 28) * 4180 + 40).astype(np.float32)
+        np.testing.assert_array_equal(raw._x7u_index(y, 0, 4096), expected)
+        self.assertLess(int(expected.max()), 1 << 24)  # integer float32 stays exact
+
+    def test_x7u_12mp_verify_accepts_matching_geometry(self):
+        h, w = 3072, 4096
+        orig = np.zeros((h, w), dtype=np.float32)
+        for y0 in (200, 1200, 2400):
+            yy, xx = np.meshgrid(
+                np.arange(y0, y0 + 130, dtype=np.int64),
+                np.arange(w, dtype=np.int64), indexing="ij")
+            field = raw._rgb_field_mode(raw._x7u_index(yy, xx, w), np.float32(0.0), "x7u_750").sum(-1)
+            orig[y0:y0 + 130] = np.float32(32768.0) + np.float32(200.0) * field
+        ok, corr = raw._verify_x7u_phase(orig)
+        self.assertTrue(ok)
+        self.assertGreater(corr, 0.99)
+
     def test_x7u_output_agrees_with_phase_sampler(self):
         # Check both sides of the two float32 spacing changes and the last row.
         for width in (6144, 8192):
@@ -32,9 +53,16 @@ class NoiseModelTests(unittest.TestCase):
                     np.testing.assert_allclose(field[:, x], sampled, rtol=1e-6, atol=1e-6)
 
     def test_x7u_rejects_unknown_layout_or_absent_pattern(self):
-        for shape in ((6144, 7104), (5312, 8192), (6144, 6144)):
+        for shape in ((6144, 7104), (5312, 8192), (6144, 6144),
+                      (3072, 8192), (6144, 4096), (4096, 3072)):
             empty = np.broadcast_to(np.float32(500), shape)
             self.assertFalse(raw._verify_x7u_phase(empty)[0])
+
+    def test_detect_exact_shift_skips_50mp_bands_for_12mp(self):
+        self.assertEqual(
+            raw.detect_exact_shift(np.zeros((3072, 4096), dtype=np.uint16)),
+            (0.0, 1.0, [0, 0, 0], [0.0, 0.0, 0.0]),
+        )
 
     def test_lens_candidates_are_subject_to_both_folds(self):
         rng = np.random.default_rng(42)
