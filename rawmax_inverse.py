@@ -134,6 +134,110 @@ def _pro_random_840(x):
     return out
 
 
+_MALI_T_MAIN = np.array([
+    0x00000000, 0x3dc8bd91, 0x3e47c695, 0x3e949fe7,
+    0x3ec3ee7d, 0x3ef15a92, 0x3f0e3a3d, 0x3f226759,
+    0x00000000, 0x3f45e438, 0x3f54daef, 0x3f61c5af,
+    0x3f6c837e, 0x3f74fa16, 0x3f7b14b4, 0x3f7ec46c,
+], dtype=np.uint32)
+_MALI_T_AXIS = np.array([0x80000000, 0x3f34fc52, 0x3f800000, 0x3f350d94], dtype=np.uint32)
+_MALI_T_OFF = np.array([
+    0xb9434000, 0xb5372000, 0xb6574000, 0x361ba000,
+    0x36a4c000, 0x36470000, 0xb6eea000, 0x36a60000,
+], dtype=np.uint32)
+
+
+def _build_mali_tables():
+    sin_u = np.empty(64, dtype=np.uint32)
+    off_u = np.empty(64, dtype=np.uint32)
+    for k in range(64):
+        sgn = (k << 26) & 0x80000000
+        if (k & 7) == 0:
+            sin_u[k] = _MALI_T_AXIS[(k >> 3) & 3] ^ sgn
+        else:
+            sin_u[k] = _MALI_T_MAIN[((-k) if (k & 16) else k) & 15] ^ sgn
+        if (k & 15) == 0:
+            off_u[k] = 0x80000000
+        else:
+            w8 = k >> 3
+            off_u[k] = _MALI_T_OFF[((-k) if (w8 & 1) else k) & 7] ^ ((w8 & 1) << 31)
+    return sin_u.view(np.float32), np.roll(sin_u, -16).view(np.float32), off_u.view(np.float32)
+
+
+_MALI_SIN_TAB, _MALI_COS_TAB, _MALI_OFF_TAB = _build_mali_tables()
+_MALI_C12 = np.uint32(0x3daaa720).view(np.float32)
+_MALI_PI_F32 = float(np.uint32(0x40490fdb).view(np.float32))
+_MALI_C2OPI = np.uint32(0x3f22f983).view(np.float32)
+_MALI_BIAS = np.uint32(0x49400000).view(np.float32)
+_MALI_P0 = np.uint32(0xbfc80000).view(np.float32)
+_MALI_P1 = np.uint32(0xbc07ed51).view(np.float32)
+_MALI_P2 = np.uint32(0xae85a309).view(np.float32)
+
+
+def _fma32(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
+    return (a.astype(np.float64) * b.astype(np.float64) + c.astype(np.float64)).astype(np.float32)
+
+
+def _mali_sin_f32(x: np.ndarray) -> np.ndarray:
+    """Mali 5th-gen float32 sin (64-entry table + degree-5 polynomial + 80-bit 2/pi reduction)."""
+    x = np.asarray(x, dtype=np.float32)
+    large = np.abs(x) >= np.float32(39086.0)
+    k = np.empty(x.shape, dtype=np.int32)
+    e_hi = np.empty(x.shape, dtype=np.float32)
+    e_lo = np.empty(x.shape, dtype=np.float32)
+
+    if np.any(large):
+        xl = x[large].astype(np.float64)
+        p0 = xl * _ADR_W0
+        p0 -= np.floor(p0 * 0.25) * 4.0
+        p1 = xl * _ADR_W1
+        p1 -= np.floor(p1 * 0.25) * 4.0
+        p2 = xl * _ADR_W2
+        p2 -= np.floor(p2 * 0.25) * 4.0
+        t32 = (p0 + p1 + p2 + xl * _ADR_W3) * 16.0
+        k_int = np.rint(t32)
+        k[large] = (k_int.astype(np.int64) & 63).astype(np.int32)
+        d_full = (t32 - k_int) * (1.0 / 32.0)
+        d_hi = d_full.astype(np.float32).astype(np.float64)
+        d_lo = d_full - d_hi
+        prod = d_hi * _MALI_PI_F32
+        eh = prod.astype(np.float32)
+        ecc = (prod - eh.astype(np.float64)).astype(np.float32)
+        e_hi[large] = eh
+        e_lo[large] = (d_lo * _MALI_PI_F32 + ecc.astype(np.float64)).astype(np.float32)
+
+    small = ~large
+    if np.any(small):
+        xs = x[small]
+        x_u6 = _fma32(xs, _MALI_C2OPI, _MALI_BIAS)
+        kf = x_u6 - _MALI_BIAS
+        k[small] = (x_u6.view(np.uint32) & np.uint32(63)).astype(np.int32)
+        t0 = _fma32(kf, _MALI_P0, xs)
+        e_hi[small] = _fma32(kf, _MALI_P1, t0)
+        e_lo[small] = kf * _MALI_P2
+
+    sp420 = e_lo + _MALI_OFF_TAB[k]
+    sp41c = e_hi + sp420
+    sp418 = sp41c * sp41c
+    sp414 = sp41c - e_hi
+    sp410 = sp418 * _MALI_C12
+    sp40c = (sp414 - sp420) * np.float32(0.5)
+    sp408 = _fma32(sp41c, sp410, sp40c) * np.float32(2.0)
+    sp404 = sp41c - sp408
+    sp400 = _fma32(sp418, sp410, -sp418) * np.float32(0.5)
+    sk = _MALI_SIN_TAB[k]
+    ck = _MALI_COS_TAB[k]
+    out = _fma32(sp404, ck, sp400 * sk) + sk
+    return np.where(x == np.float32(0.0), x, out)
+
+
+def _pro_random_mali(x: np.ndarray) -> np.ndarray:
+    s = _mali_sin_f32(x)
+    y = _fract_f32(np.float32(10000.0) * s)
+    y = _fract_f32(np.float32(100.0) * y)
+    return np.clip(y, np.float32(0.01), np.float32(0.99999994))
+
+
 def _adreno_noise_s(s: np.ndarray, random=_pro_random_adreno) -> np.ndarray:
     s = np.asarray(s, dtype=np.float32)
     g0 = _pro_gauss(random(s + np.float32(1.0)), random(s + np.float32(100.0)))
@@ -1367,21 +1471,19 @@ _PROFILE_ROWS_4GEN = {
     'X9U_Main2X': (102.070500383, 156.861944619, 105.279984802, 265.769135436, 333.915459293, 265.996049634),
     'X9U_Tele1': (218.895539828, 233.688043014, 220.89365788, 54.732329413, 55.256440768, 57.367771915),
     'X9U_Tele2': (49.980686933, 52.078478916, 48.351788928, 25.057880771, 25.919299159, 26.265772048),
+    'X7U_Wide': (201.3886872, 197.785317, 196.1774804, 87.0518528, 86.4371528, 86.8528905),
+    'X7U_Main1X': (64.1844836, 32.8801905, 51.8495496, 988.3026034, 894.3245276, 986.3565707),
+    'X7U_Main2X': (105.2799848, 156.8619446, 102.0705004, 265.9960496, 333.9154593, 265.7691354),
+    'X7U_Tele1': (237.8262448, 219.8945989, 229.5498412, 55.3376536, 56.0500507, 55.1752279),
+    'X7U_Tele2': (208.6560457, 196.6649517, 207.9717856, 105.558658, 102.6473056, 101.7957353),
     'X8U_Wide': (194.206485, 198.580763, 200.905446, 88.799287, 87.19929, 86.769599),
     'X8U_Main': (11.806756, 5.739896, 9.331856, 178.765683, 166.230321, 184.938505),
     'X8U_Tele1': (82.428978, 79.028509, 86.057591, 19.21806, 17.474237, 18.578906),
     'X8U_Tele2': (52.337725, 49.144272, 52.304197, 26.834007, 26.369516, 25.726033),
-    'X9_Wide': (208.603544, 222.546072, 232.796438, 5.558067, 0.01, 9.337257),
-    'X9_Main': (32.514799, 47.646562, 23.566078, 70.862727, 73.354693, 66.961188),
-    'X9_Tele': (42.677898, 50.881144, 42.752913, 38.024418, 40.720672, 42.540084),
+    'X9_Wide': (210.4390804, 223.6646503, 233.5474083, 0.0, 0.0, 0.0),
+    'X9_Main': (31.4621189, 48.1804483, 22.8362466, 68.9350669, 71.2111217, 68.273283),
+    'X9_Tele': (43.0585086, 51.3492658, 43.7919457, 39.9040364, 42.5947376, 41.4687511),
 }
-
-# Empirically recovered Adreno 750 symmetric Δ|sin|(r) table on r in [0, pi/2] (64 uniform bins of folded t).
-_X7U_DSIN64 = np.asarray([-1.302209e-09, -3.078151e-09, -2.846333e-09, -7.940130e-10, -2.931692e-09, -2.605746e-09, -5.831199e-09, -4.185975e-09, -1.243674e-08, -1.405272e-08, -1.078984e-08, -1.019314e-08, -1.205410e-08, -8.242002e-09, -1.072215e-08, -1.241434e-08, -1.740040e-08, -2.167948e-08, -2.247953e-08, -1.819727e-08, -1.725541e-08, -2.125673e-08, -1.963782e-08, -1.713004e-08, -1.745293e-08, -1.500787e-08, -1.900194e-08, -1.767265e-08, -1.614397e-08, -1.585197e-08, -1.471368e-08, -1.352696e-08, -2.739958e-08, -2.829454e-08, -2.144651e-08, -3.506121e-08, -2.490322e-08, -2.887313e-08, -2.962760e-08, -2.784015e-08, -2.507346e-08, -2.449201e-08, -2.503722e-08, -1.680933e-08, -1.745466e-08, -1.663208e-08, -1.499299e-08, -2.213911e-08, -1.320779e-08, -1.120256e-08, -1.704826e-08, -6.712477e-09, -1.534872e-08, -9.060356e-09, -5.747874e-09, -6.421762e-09, -9.633389e-09, -5.407483e-09, -9.692918e-10, 4.084036e-09, 1.380249e-09, 2.697105e-09, -4.227158e-09, 1.381543e-08], dtype=np.float64)
-
-_X7U_STRIDE = 8358
-_X7U_OFFSET = 501562  # 60 * 8358 + 82
-
 
 def _detect_oppo_gen(path: Path) -> str:
     """Identify OPPO Find X7U / X8U / X9 / X9U from DNG TIFF Model & UniqueCameraModel tags."""
@@ -1440,6 +1542,9 @@ def _lens_candidates_4gen(path: Path, gen: str) -> tuple:
     if gen == "X9U":
         table = ((2.63, ("X9U_Wide",)), (7.73, ("X9U_Main1X", "X9U_Main2X")),
                  (20.10, ("X9U_Tele1",)), (34.80, ("X9U_Tele2",)))
+    elif gen == "X7U":
+        table = ((2.59, ("X7U_Wide",)), (8.67, ("X7U_Main1X", "X7U_Main2X")),
+                 (15.38, ("X7U_Tele1",)), (22.36, ("X7U_Tele2",)))
     elif gen == "X8U":
         table = ((2.30, ("X8U_Wide",)), (8.67, ("X8U_Main",)),
                  (16.53, ("X8U_Tele1",)), (24.85, ("X8U_Tele2",)))
@@ -1453,39 +1558,171 @@ def _lens_candidates_4gen(path: Path, gen: str) -> tuple:
     return ()
 
 
-def _pro_random_x7u(x_f32: np.ndarray) -> np.ndarray:
-    """Adreno 750 empirical sin + FMA fract random generator (takes float32 index array)."""
-    xd = x_f32.astype(np.float64)
-    s = np.sin(xd)
-    t = (xd * (2.0 / np.pi)) % 2.0
-    f = np.where(t <= 1.0, t, 2.0 - t)
-    b = np.clip((f * len(_X7U_DSIN64)).astype(np.intp), 0, len(_X7U_DSIN64) - 1)
-    s = s + np.where(s >= 0.0, 1.0, -1.0) * _X7U_DSIN64[b]
-    f1 = (10000.0 * s) % 1.0
-    f2 = (100.0 * f1) % 1.0
-    return np.clip(f2, 0.01, 1.0)
+# Validated Find X7 Ultra width -> (internal row stride, horizontal offset); both use y + 60.
+_X7U_LAYOUTS = {8192: (8358, 82), 6144: (8378, 1046)}
+
+
+def _x7u_index(y, x, width):
+    stride, left = _X7U_LAYOUTS[width]
+    # Rounding the row product before adding x matters past 2**25.
+    row = np.asarray((y + 60) * stride, dtype=np.float32)
+    return row + np.asarray(x + left, dtype=np.float32)
+
+
+def _build_adreno750_sfu_tables():
+    """Analytic piecewise-quadratic Chebyshev tables for sin(pi/2 * fc) on [0, 1)."""
+    def cheb_quad(starts, step):
+        mid = starts + 0.5 * step
+        half = 0.5 * step
+        tk = np.cos((np.arange(16) + 0.5) * np.pi / 16.0)
+        yk = np.sin(0.5 * np.pi * (mid[:, None] + half * tk[None, :]))
+        a0 = np.mean(yk, axis=1)
+        a1 = 2.0 * np.mean(yk * tk[None, :], axis=1)
+        a2 = 2.0 * np.mean(yk * (2.0 * tk[None, :] ** 2 - 1.0), axis=1)
+        return a0 - a1 + a2, 2.0 * a1 - 8.0 * a2, 8.0 * a2
+
+    return (
+        cheb_quad(0.5 + np.arange(32) / 64.0, 1.0 / 64.0),
+        cheb_quad(0.0625 + np.arange(56) / 128.0, 1.0 / 128.0),
+        cheb_quad(np.arange(16) / 256.0, 1.0 / 256.0),
+    )
+
+
+_A750_C2, _A750_C1, _A750_C0 = _build_adreno750_sfu_tables()
+
+
+def _adreno750_sin_f32(x: np.ndarray) -> np.ndarray:
+    """Adreno 750 float32 sin: 48-bit 2/pi reduction, RTZ float32 fold, 104-segment Chebyshev SFU."""
+    x = np.asarray(x, dtype=np.float32)
+    bits = x.view(np.uint32)
+    sgn = (bits >> np.uint32(31)).astype(np.uint8)
+    exp = ((bits >> np.uint32(23)) & np.uint32(0xFF)).astype(np.int32) - 127
+    man = ((bits & np.uint32(0x7FFFFF)) | np.uint32(0x800000)).astype(np.uint64)
+    sh = exp - 23
+    p_lo = man * np.uint64(0x6E4E44)
+    p_hi = man * np.uint64(0xA2F983)
+    mask50 = np.uint64((1 << 50) - 1)
+    res = np.empty(x.shape, dtype=np.uint64)
+    pos = sh >= 0
+    if np.any(pos):
+        s = sh[pos].astype(np.uint64)
+        t1 = np.where(s < 26, (p_hi[pos] << (s + np.uint64(24))) & mask50, np.uint64(0))
+        t2 = np.where(s < 50, (p_lo[pos] << s) & mask50, np.uint64(0))
+        res[pos] = (t1 + t2) & mask50
+    neg = ~pos
+    if np.any(neg):
+        s = (-sh[neg]).astype(np.uint64)
+        hi48 = p_hi[neg] + (p_lo[neg] >> np.uint64(24))
+        lo24 = p_lo[neg] & np.uint64(0xFFFFFF)
+        res[neg] = np.where(
+            s <= 24,
+            ((hi48 << (np.uint64(24) - s)) + (lo24 >> s)) & mask50,
+            np.where(s < 88, (hi48 >> np.minimum(s - np.uint64(24), np.uint64(63))) & mask50, np.uint64(0)),
+        )
+    q = ((res >> np.uint64(48)) & np.uint64(3)).astype(np.uint8)
+    frac = res & np.uint64((1 << 48) - 1)
+    f_int = np.where((q & 1) != 0, np.uint64(1 << 48) - frac, frac)
+    fd = f_int.astype(np.float64) * (2.0 ** -48)
+    fc32 = fd.astype(np.float32)
+    over = fc32.astype(np.float64) > fd
+    if np.any(over):
+        fb = fc32.view(np.uint32).copy()
+        fb[over] -= np.uint32(1)
+        fc32 = fb.view(np.float32)
+    fc = fc32.astype(np.float64)
+    y = np.empty_like(fc)
+    m2 = fc >= 0.5
+    m1 = (~m2) & (fc >= 0.0625)
+    m0 = ~m2 & ~m1
+    scale21 = float(1 << 21)
+    inv21 = 1.0 / scale21
+    if np.any(m2):
+        xv = fc[m2]
+        z = (xv - 0.5) * 64.0
+        idx = np.clip(np.floor(z).astype(np.int32), 0, 31)
+        u = z - idx
+        ut = np.floor((xv - (0.5 + idx * (1.0 / 64.0))) * scale21) * (inv21 * 64.0)
+        y[m2] = _A750_C2[0][idx] + _A750_C2[1][idx] * u + _A750_C2[2][idx] * (ut * ut)
+    if np.any(m1):
+        xv = fc[m1]
+        z = (xv - 0.0625) * 128.0
+        idx = np.clip(np.floor(z).astype(np.int32), 0, 55)
+        u = z - idx
+        ut = np.floor((xv - (0.0625 + idx * (1.0 / 128.0))) * scale21) * (inv21 * 128.0)
+        y[m1] = _A750_C1[0][idx] + _A750_C1[1][idx] * u + _A750_C1[2][idx] * (ut * ut)
+    if np.any(m0):
+        xv = fc[m0]
+        z = xv * 256.0
+        idx = np.clip(np.floor(z).astype(np.int32), 0, 15)
+        u = z - idx
+        ut = np.floor((xv - idx * (1.0 / 256.0)) * scale21) * (inv21 * 256.0)
+        y[m0] = _A750_C0[0][idx] + _A750_C0[1][idx] * u + _A750_C0[2][idx] * (ut * ut)
+    yf = np.clip(y, 0.0, 1.0).astype(np.float32)
+    sign_out = sgn ^ ((q >> 1) & 1)
+    return np.where(x == np.float32(0.0), x, np.where(sign_out != 0, -yf, yf))
+
+
+def _pro_random_x7u(x: np.ndarray) -> np.ndarray:
+    s = _adreno750_sin_f32(x)
+    return np.clip(_fract_f32(np.float32(1_000_000.0) * s), np.float32(0.01), np.float32(1.0))
+
+
+def _x7u_components(x):
+    """Evaluate the deterministic Box-Muller radius and cosine factors for Find X7 Ultra."""
+    u = _pro_random_x7u(x)
+    return np.sqrt(np.float32(-2.0) * np.log(u)), np.cos(TWO_PI * u)
+
+
+def _strip_gauss_x7u(y0: int, y1: int, w: int) -> np.ndarray:
+    """Use a shared integer range per strip with the same two roundings as the sampler."""
+    y = np.arange(y0, y1, dtype=np.int32)[:, None]
+    x = np.arange(w, dtype=np.int32)[None, :]
+    s = _x7u_index(y, x, w)
+    origin = int(s[0, 0])
+    last = int(s[-1, -1] + np.float32(300))
+    tab = np.arange(origin, last + 1, dtype=np.int32).astype(np.float32)
+    radius, cosine = _x7u_components(tab)
+    out = np.empty(s.shape + (3,), dtype=np.float32)
+    for i in (1, 2, 3):
+        a = (s + np.float32(i)).astype(np.int32) - origin
+        b = (s + np.float32(100 * i)).astype(np.int32) - origin
+        out[..., i - 1] = radius[a] * cosine[b] / np.float32(3)
+    return out
+
+
+
+def _random_fn_for_mode(sin_mode: str):
+    if sin_mode == "adreno840":
+        return _pro_random_840
+    if sin_mode == "mali":
+        return _pro_random_mali
+    return _pro_random
+
+
+def _noise_fn_for_mode(sin_mode: str):
+    if sin_mode == "adreno840":
+        return lambda s: _adreno_noise_s(s, random=_pro_random_840)
+    if sin_mode == "mali":
+        return lambda s: _adreno_noise_s(s, random=_pro_random_mali)
+    return _std_noise_s
 
 
 def _rgb_field_mode(n_int: np.ndarray, shift: np.float32, sin_mode: str) -> np.ndarray:
-    """Evaluate 3-channel z/3 Gaussian field for sin_mode in ('adreno840', 'ieee32', 'x7u_750')."""
+    """Evaluate the 3-channel z/3 Gaussian field for sin_mode in ('adreno840', 'mali', 'ieee32', 'x7u_750')."""
     s = n_int.astype(np.float32) + np.float32(shift)
     if sin_mode == "x7u_750":
-        out = np.empty((s.size, 3), dtype=np.float32)
-        sf = s.ravel()
-        for idx, i in enumerate((1, 2, 3)):
-            u1 = _pro_random_x7u(sf + np.float32(i))
-            u2 = _pro_random_x7u(sf + np.float32(100 * i))
-            out[:, idx] = (np.sqrt(-2.0 * np.log(u1)) * np.cos(2.0 * np.pi * u2) / 3.0).astype(np.float32)
-        return out.reshape(s.shape + (3,))
-    random = _pro_random_840 if sin_mode == "adreno840" else _pro_random
+        a, b = _x7u_components(s[..., None] + np.float32([1, 2, 3, 100, 200, 300]))
+        return (a[..., :3] * b[..., 3:]) / np.float32(3)
+    random = _random_fn_for_mode(sin_mode)
     return np.stack([_pro_gauss(random(s + np.float32(i)),
                                 random(s + np.float32(100 * i))) / np.float32(3)
                      for i in (1, 2, 3)], axis=-1)
 
 
-def _detect_shift_robust(orig: np.ndarray, use_840_hint: bool = False) -> tuple:
+def _detect_shift_robust(orig: np.ndarray, use_840_hint: bool = False, sin_mode: str = None) -> tuple:
     """Use the fast shift detector with the target sin model; recover with flat-masked 2D bands if weak or stalled."""
-    noise_fn = (lambda s: _adreno_noise_s(s, random=_pro_random_840)) if use_840_hint else _std_noise_s
+    mode = sin_mode if sin_mode is not None else ("adreno840" if use_840_hint else "ieee32")
+    noise_fn = _noise_fn_for_mode(mode)
     s_est, fine_ulp, shifts, corrs = detect_exact_shift(orig, noise_fn=noise_fn)
     H, W = orig.shape
     need_coarse = max(corrs[1], corrs[2]) < 0.08 or (corrs[0] < 0.10 and max(corrs[1], corrs[2]) >= 0.08)
@@ -1615,12 +1852,15 @@ def _detect_shift_robust(orig: np.ndarray, use_840_hint: bool = False) -> tuple:
     return s_est, fine_ulp, shifts, corrs
 
 
-def _decide_adreno_robust(orig: np.ndarray, shift_f32: np.float32, prefer_840: bool = False,
-                          ref_shift=None) -> tuple:
-    """Compare target Adreno 840 sin directly against standard IEEE float32 sin on flat-masked e=22..24 bands."""
+def _compare_sin_models(orig: np.ndarray, cand_mode: str, cand_shift: np.float32,
+                        ref_mode: str = "ieee32", ref_shift=None) -> list:
+    """Compare candidate sin model against reference on flat-masked e=22..24 bands."""
     H, W = orig.shape
     gains = []
-    ref_f32 = shift_f32 if ref_shift is None else np.float32(ref_shift)
+    cand_f32 = np.float32(cand_shift)
+    ref_f32 = cand_f32 if ref_shift is None else np.float32(ref_shift)
+    cand_fn = _noise_fn_for_mode(cand_mode)
+    ref_fn = _noise_fn_for_mode(ref_mode)
     for e in (22, 23, 24):
         y_lo = max(0, (1 << e) // W + 2)
         y_hi = min(H - 2, (1 << (e + 1)) // W - 2)
@@ -1648,10 +1888,17 @@ def _decide_adreno_robust(orig: np.ndarray, shift_f32: np.float32, prefer_840: b
             df = (fn(n2 + phase) - fn(n0 + phase)).astype(np.float64)
             df -= df.mean()
             return float((dy_m @ df) / (dy_n * (math.sqrt(float(df @ df)) + 1e-12)))
-        r_ref = corr_fn(_std_noise_s, ref_f32)
-        r_840 = corr_fn(lambda s: _adreno_noise_s(s, random=_pro_random_840), shift_f32)
-        if max(r_840, r_ref) > 0.04:
-            gains.append(r_840 - r_ref)
+        r_ref = corr_fn(ref_fn, ref_f32)
+        r_cand = corr_fn(cand_fn, cand_f32)
+        if max(r_cand, r_ref) > 0.04:
+            gains.append(r_cand - r_ref)
+    return gains
+
+
+def _decide_adreno_robust(orig: np.ndarray, shift_f32: np.float32, prefer_840: bool = False,
+                          ref_shift=None) -> tuple:
+    """Compare target Adreno 840 sin directly against standard IEEE float32 sin on flat-masked e=22..24 bands."""
+    gains = _compare_sin_models(orig, "adreno840", shift_f32, "ieee32", ref_shift=ref_shift)
     if prefer_840:
         if len(gains) >= 1 and sum(gains) > 0.005 and min(gains) > -0.002:
             return True, float(np.mean(gains))
@@ -1659,6 +1906,56 @@ def _decide_adreno_robust(orig: np.ndarray, shift_f32: np.float32, prefer_840: b
     if len(gains) >= 2 and min(gains) > 0.005:
         return True, float(np.mean(gains))
     return False, float(np.mean(gains)) if gains else 0.0
+
+
+def _select_phase_and_sin_model(orig: np.ndarray, gen: str, use_hw_sin: bool) -> tuple:
+    """Jointly select (phase, sin_mode, corrs) across 'adreno840', 'mali', and 'ieee32'."""
+    if not use_hw_sin:
+        exact_shift, _, _, corrs = _detect_shift_robust(orig, sin_mode="ieee32")
+        return exact_shift, "ieee32", corrs
+
+    if gen in ("X9U", "X8U"):
+        exact_shift, use_ad, corrs = _select_phase_model(orig, prefer_840=True, allow_other_840=False)
+        return exact_shift, ("adreno840" if use_ad else "ieee32"), corrs
+
+    if gen == "X9":
+        exact_shift, _, _, corrs = _detect_shift_robust(orig, sin_mode="mali")
+        if max(corrs) < 0.08:
+            ref_shift, _, _, ref_corrs = _detect_shift_robust(orig, sin_mode="ieee32")
+            if max(ref_corrs) >= 0.08:
+                gains = _compare_sin_models(orig, "mali", ref_shift, "ieee32", ref_shift=ref_shift)
+                if gains and sum(gains) > 0.0:
+                    return ref_shift, "mali", ref_corrs
+                return ref_shift, "ieee32", ref_corrs
+            return exact_shift, "mali", corrs
+        gains = _compare_sin_models(orig, "mali", exact_shift, "ieee32", ref_shift=exact_shift)
+        if len(gains) >= 2 and max(gains) < -0.005:
+            ref_shift, _, _, ref_corrs = _detect_shift_robust(orig, sin_mode="ieee32")
+            if max(ref_corrs) >= 0.08:
+                gains2 = _compare_sin_models(orig, "mali", exact_shift, "ieee32", ref_shift=ref_shift)
+                if len(gains2) >= 2 and max(gains2) < -0.005:
+                    return ref_shift, "ieee32", ref_corrs
+        return exact_shift, "mali", corrs
+
+    # OTHER (e.g. Find X9 Pro / Find X10 / other Dimensity or Snapdragon RAW Max models)
+    exact_shift, _, _, corrs = _detect_shift_robust(orig, sin_mode="ieee32")
+    if max(corrs) < 0.08:
+        return exact_shift, "ieee32", corrs
+    cand_ad, _ = _decide_adreno_robust(orig, np.float32(exact_shift), prefer_840=False)
+    if cand_ad:
+        ad_phase, _, _, ad_corrs = _detect_shift_robust(orig, sin_mode="adreno840")
+        if max(ad_corrs) >= 0.08:
+            confirmed, _ = _decide_adreno_robust(orig, np.float32(ad_phase), prefer_840=False, ref_shift=exact_shift)
+            if confirmed:
+                return ad_phase, "adreno840", ad_corrs
+    g_mali = _compare_sin_models(orig, "mali", exact_shift, "ieee32", ref_shift=exact_shift)
+    if len(g_mali) >= 2 and min(g_mali) > 0.001 and sum(g_mali) > 0.005:
+        mali_phase, _, _, mali_corrs = _detect_shift_robust(orig, sin_mode="mali")
+        if max(mali_corrs) >= 0.08:
+            g_mali2 = _compare_sin_models(orig, "mali", mali_phase, "ieee32", ref_shift=exact_shift)
+            if len(g_mali2) >= 2 and min(g_mali2) > 0.001 and sum(g_mali2) > 0.005:
+                return mali_phase, "mali", mali_corrs
+    return exact_shift, "ieee32", corrs
 
 
 def _select_phase_model(orig: np.ndarray, prefer_840: bool, allow_other_840: bool = False) -> tuple:
@@ -1691,12 +1988,12 @@ def _select_phase_model(orig: np.ndarray, prefer_840: bool, allow_other_840: boo
 
 
 def _verify_x7u_phase(orig: np.ndarray) -> tuple:
-    """Confirm X7U fixed coordinate mapping n = (y+60)*8358 + (x+82) against a shifted negative control."""
+    """Confirm the candidate X7U geometry against a shifted negative control."""
     H, W = orig.shape
-    if W != 8192 or H != 6144:
+    if W not in _X7U_LAYOUTS or H != 6144:
         return False, 0.0
     corrs = []
-    for y0 in (200, 1400, 2600):
+    for y0 in (200, 1400, 4800):
         p0 = orig[y0:y0 + 128:2, ::4]
         p2 = orig[y0 + 2:y0 + 130:2, ::4]
         dy = p2 - p0
@@ -1712,8 +2009,8 @@ def _verify_x7u_phase(orig: np.ndarray) -> tuple:
         dy_n = math.sqrt(float(dy_m @ dy_m)) + 1e-12
         yy, xx = np.meshgrid(np.arange(y0, y0 + 128, 2, dtype=np.int64),
                              np.arange(0, W, 4, dtype=np.int64), indexing="ij")
-        n0 = yy[m] * _X7U_STRIDE + xx[m] + _X7U_OFFSET
-        n2 = (yy[m] + 2) * _X7U_STRIDE + xx[m] + _X7U_OFFSET
+        n0 = _x7u_index(yy[m], xx[m], W)
+        n2 = _x7u_index(yy[m] + 2, xx[m], W)
         df = (_rgb_field_mode(n2, np.float32(0.0), "x7u_750") - _rgb_field_mode(n0, np.float32(0.0), "x7u_750")).sum(1).astype(np.float64)
         df -= df.mean()
         r_ok = float((dy_m @ df) / (dy_n * (math.sqrt(float(df @ df)) + 1e-12)))
@@ -1774,8 +2071,12 @@ def _witnesses_cfa(a: np.ndarray, shift: np.float32, cfa: str, sin_mode: str,
     y, x, fold = y[good], x[good], fold[good]
     if len(y) < 4096:
         return None
-    n0 = y * st + x + offset
-    n2 = (y + 2) * st + x + offset
+    if sin_mode == "x7u_750":
+        n0 = _x7u_index(y, x, w)
+        n2 = _x7u_index(y + 2, x, w)
+    else:
+        n0 = y * st + x + offset
+        n2 = (y + 2) * st + x + offset
     u = _rgb_field_mode(n2, shift, sin_mode) - _rgb_field_mode(n0, shift, sin_mode)
     return c[good], u, a[y + 2, x].astype("f") - a[y, x].astype("f"), fold
 
@@ -1918,7 +2219,7 @@ def _profile_for_frame_4gen(a: np.ndarray, shift: np.float32, choices: tuple,
         g1, red1, se1 = info
         print(f"    已通过单帧全亮度三路拟合（留出折幅度比 {g1:.4f}，SE={se1:.4f}）")
         return p_fit, "frame_rgb"
-    print("    双折未确认全亮度三路模型，回退至原估算流程")
+    print("    双折未确认全亮度三路模型")
     return None, None
 
 
@@ -1930,7 +2231,7 @@ def _contiguous_gauss_gen(first: int, size: int, shift: np.float32, sin_mode: st
     s = n.astype(np.float32) + np.float32(shift)
     if s[-1] >= 2**26 - 512:
         return _rgb_field_mode(n[:size], shift, sin_mode)
-    rnd = _pro_random_840 if sin_mode == "adreno840" else _pro_random
+    rnd = _random_fn_for_mode(sin_mode)
     if s[0] >= 2**23:
         origin = int(s[0])
         tab = rnd(np.arange(origin, int(s[size - 1]) + 309, dtype=np.int64).astype(np.float32))
@@ -1950,38 +2251,6 @@ def _contiguous_gauss_gen(first: int, size: int, shift: np.float32, sin_mode: st
             return result
     return np.stack([_pro_gauss(random_at(i), random_at(100 * i)) / np.float32(3)
                      for i in (1, 2, 3)], axis=-1)
-
-
-def _strip_gauss_x7u(y0: int, y1: int, w: int) -> np.ndarray:
-    """Generate exact (y1-y0, w, 3) field for X7U stride=8358, offset=501562, reusing shared random values per row."""
-    rows = y1 - y0
-    out = np.empty((rows, w, 3), dtype=np.float32)
-    for ry in range(rows):
-        base = (y0 + ry) * _X7U_STRIDE + _X7U_OFFSET
-        n = np.arange(base, base + w + 301, dtype=np.int64)
-        s = n.astype(np.float32)
-        if s[0] >= 2**23:
-            origin = int(s[0])
-            tab = _pro_random_x7u(np.arange(origin, int(s[w - 1]) + 309, dtype=np.int64).astype(np.float32))
-            def r_at(d):
-                return tab[(s[:w] + np.float32(d)).astype(np.int32) - origin]
-        else:
-            tab = _pro_random_x7u(s)
-            def r_at(d):
-                u = s[:w] + np.float32(d)
-                valid = s[d:d + w] == u
-                if valid.all():
-                    return tab[d:d + w]
-                if valid.mean() < 0.5:
-                    return _pro_random_x7u(u)
-                res = tab[d:d + w].copy()
-                res[~valid] = _pro_random_x7u(u[~valid])
-                return res
-        for idx, i in enumerate((1, 2, 3)):
-            u1 = r_at(i)
-            u2 = r_at(100 * i)
-            out[ry, :, idx] = (np.sqrt(-2.0 * np.log(u1)) * np.cos(2.0 * np.pi * u2) / 3.0).astype(np.float32)
-    return out
 
 
 def _camera_rgb_cfa(plane: np.ndarray, cfa: str) -> np.ndarray:
@@ -2479,13 +2748,15 @@ def process_one(src: Path, dst: Path, use_adreno: bool, compress: bool = True):
     gen = _detect_oppo_gen(src)
     zero_bl = _zero_black_level(src)
 
-    # Find X7 Ultra uses fixed internal stride=8358, offset=501562, randomNum=0.
-    if gen == "X7U" and zero_bl:
+    if gen == "X7U":
+        if not zero_bl:
+            print("    跳过：X7 Ultra 的黑电平非零")
+            return False
         ok_x7, r_x7 = _verify_x7u_phase(orig)
         if ok_x7:
-            print(f"    识别为 Find X7 Ultra 固定步长坐标（相关性 {r_x7:.3f}）")
-            profile, tag = _profile_for_frame_4gen(orig_u16, np.float32(0.0), (), cfa, "x7u_750",
-                                                   stride=_X7U_STRIDE, offset=_X7U_OFFSET)
+            print(f"    识别为 Find X7 Ultra 步长 {_X7U_LAYOUTS[W][0]}（相关性 {r_x7:.3f}）")
+            choices = _lens_candidates_4gen(src, gen)
+            profile, tag = _profile_for_frame_4gen(orig_u16, np.float32(0.0), choices, cfa, "x7u_750")
             if profile is not None:
                 del orig
                 clean_u16 = _invert_profile_cfa(orig_u16, np.float32(0.0), profile, cfa, "x7u_750", is_x7u=True)
@@ -2496,9 +2767,10 @@ def process_one(src: Path, dst: Path, use_adreno: bool, compress: bool = True):
                 print(f"    已保存 {dst}（{dst.stat().st_size / 1048576:.1f} MiB，含恢复数据）")
                 return True
 
-    prefer_840 = (gen in ("X9U", "X8U")) and use_adreno
-    allow_other_840 = (gen == "OTHER") and use_adreno
-    exact_shift, use_adreno, corrs = _select_phase_model(orig, prefer_840, allow_other_840=allow_other_840)
+        print("    跳过：X7 Ultra 坐标或三通道噪声模型未通过实拍验证")
+        return False
+
+    exact_shift, sin_mode, corrs = _select_phase_and_sin_model(orig, gen, use_hw_sin=use_adreno)
     if max(corrs[0], corrs[1], corrs[2]) < 0.08:
         print("    跳过：网格状噪点特征不明显")
         return False
@@ -2506,12 +2778,14 @@ def process_one(src: Path, dst: Path, use_adreno: bool, compress: bool = True):
 
     shift_f32 = np.float32(exact_shift)
     rgb_model = gen == "X9U"
-    use_840 = (gen in ("X9U", "X8U", "OTHER")) and use_adreno
-    sin_mode = "adreno840" if use_840 else "ieee32"
-    if use_840:
+    use_840 = sin_mode == "adreno840"
+    use_adreno = use_840
+    if sin_mode == "adreno840":
         print(f"    使用 {gen} Adreno 8xx 精确整数规约正弦")
-    elif gen == "X9":
-        print("    使用 Find X9 (天玑/Mali) 标准 IEEE float32 正弦")
+    elif sin_mode == "mali":
+        print(f"    使用 {gen} 天玑 / Mali 精确查表多项式正弦")
+    else:
+        print(f"    使用 {gen} 标准 IEEE float32 正弦")
 
     if zero_bl:
         choices = _lens_candidates_4gen(src, gen)
@@ -2532,8 +2806,8 @@ def process_one(src: Path, dst: Path, use_adreno: bool, compress: bool = True):
     def _fill_field(yr):
         y0, y1 = yr
         n = np.arange(y0 * W, y1 * W, dtype=np.int64)
-        if use_840:
-            values = _adreno_noise_s(n.astype(np.float32) + shift_f32, random=_pro_random_840)
+        if sin_mode in ("adreno840", "mali"):
+            values = _noise_fn_for_mode(sin_mode)(n.astype(np.float32) + shift_f32)
         else:
             values = eval_field_chunk(n, shift_f32, use_adreno)
         field[y0:y1] = values.reshape(y1 - y0, W)
@@ -2586,7 +2860,7 @@ def process_one(src: Path, dst: Path, use_adreno: bool, compress: bool = True):
             print(f"    限制了 {changed:,} 个近黑红点的抬升量")
 
     # Keep the original version-1 recovery predictor, including for legacy readers.
-    if use_840:
+    if sin_mode in ("adreno840", "mali"):
         field = None
     payload = _pack_recovery(orig_u16, clean_u16, shift_f32, use_adreno, shot_2x2, read_2x2, field=field)
     write_compact_dng(src, dst, clean_u16, payload, compress=compress, verify=True)
