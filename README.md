@@ -102,45 +102,44 @@
 
 ## 3. 快速使用
 
-需要 Python 3.9+。推荐安装 `numpy` 和 `rawpy`（用于 DNG 解码）：
+只需下载 `rawmax_inverse.py`。安装 Python 3.9 或以上版本和依赖：
 
 ```bash
-python3 -m pip install -r requirements.txt
-# 或直接安装：python3 -m pip install numpy rawpy
+python3 -m pip install numpy rawpy
 ```
 
-解码器按 `rawpy` → `tifffile` → LibRaw 的 `unprocessed_raw` 顺序尝试。后两者为可选回退路径；如需通过 `tifffile` 解码压缩 DNG，通常还需安装 `imagecodecs`，例如 `python3 -m pip install tifffile imagecodecs`。
+处理一张照片：
 
 ```bash
-# 单张处理（默认输出到原目录或 -o 指定目录，后缀为 _inverse.dng）
-python3 rawmax_inverse.py photo.dng -o ./out/
-
-# 批量处理整个目录（不递归子目录）
-python3 rawmax_inverse.py /path/to/raw_dir/ -o ./out/
-
-# 写出未压缩 16 位 DNG（默认使用无损 JPEG / LJPEG92）
-python3 rawmax_inverse.py photo.dng -o ./out/ --uncompressed
-
-# 强制使用标准 IEEE float32 正弦
-python3 rawmax_inverse.py photo.dng -o ./out/ --standard-sin
-
-# 从 DNGPrivateData 逐像素无损还原原始 16 位 Bayer 数据
-python3 rawmax_inverse.py --restore ./out/photo_inverse.dng -o ./restored/
+python3 rawmax_inverse.py photo.dng
 ```
+
+输出是同目录下的 `photo_inverse.dng`，不会改动原片。把文件名换成目录可批量处理（不含子目录），`-o ./out` 可另选输出位置。用 `python3 rawmax_inverse.py --restore photo_inverse.dng` 可还原原始 Bayer 像素；新生成的文件不保证和原片逐字节相同。其余选项见 `--help`。
+
+解码优先用 `rawpy`；也可用 `tifffile`（压缩 DNG 通常还需 `imagecodecs`）或 LibRaw 的 `unprocessed_raw`。
+
+### 自动加速
+
+本机有合适的 C++ 编译器时，脚本会在首次运行时编译内嵌源码，之后复用用户缓存；无需下载动态库。没装编译器、缓存不可写或驱动不支持时，仍可用 NumPy。用 `--no-gpu` 可跳过所有原生加速，直接与 NumPy 对照。
+
+- **Mac**：有相应开发工具时自动使用 Metal，设备不可用时可用系统 CPU 并行计算（GCD）。要单独比较 GCD，可在命令前加 `RAWMAX_FORCE_CPU_NATIVE=1`。
+- **其他平台**：Adreno 840 模型的连续像素可用 C++ 加速；支持的 CPU 会使用 NEON 或 AVX2。系统有合适的 OpenCL GPU 时，脚本会先用参考值自检，再让 GPU 生成三通道场。舍入边界交回 CPU；恢复数据始终沿用双精度预测。
+- **验证范围**：M1 Pro 上，同一张 8160 × 6120 的 Find X9 Ultra DNG 交错运行三轮，完整命令的中位耗时为 NumPy 15.15 秒、Metal 6.19 秒、GCD 6.31 秒；三种输出文件逐字节相同。另用空的原生编译缓存运行一次，Metal 耗时 9.32 秒。
+- **手机验证**：Find X9 Ultra 的 Adreno 840 在同一相位下生成 149,817,600 个 RGB 分量，与独立 NumPy 参考逐位一致。GPU 计算、读回和 CPU 边界修正合计 0.68 秒，同机 NEON 为 1.10 秒（各一轮）。这是噪声场的计时，不含 DNG 解码、反演和写盘；其他机型和驱动需单独实测。
 
 ---
 
 ## 4. 局限性与已知边界
 
-1. **量化下界与截黑信息损失**：未截黑像素受整数截断限制，单帧理论误差下界约 `0.50 DN` RMSE；`raw == 0` 的死黑像素已丢失原始亮度，极暗区域只能结合邻域信息保守估算。
+1. **量化下界与截黑信息损失**：未截黑像素也已量化为整数，不能保证逐像素找回加噪前的连续亮度；`raw == 0` 的死黑像素已丢失原始亮度，极暗区域只能结合邻域信息保守估算。
 2. **画幅与跳过限制**：脚本跳过小于 8.5MP 的 DNG、非零黑电平文件与未通过噪声显著性校验的照片；新增 `4096 × 3072`（12MP）画幅支持，Find X7 Ultra 目前支持 `8192 × 6144`、`6144 × 6144` 与 `4096 × 3072`（方形画幅已通过主摄与 3× 长焦验证）。
-3. **恢复数据版本兼容**：新版脚本默认写出更紧凑的 `v2` 恢复数据（需使用新版脚本执行 `--restore`），同时完全兼容还原旧版脚本生成的 `v1` 文件。若确认不再需要 `--restore` 还原，经 Lightroom 或 Adobe DNG Converter 重新保存即可移除 `DNGPrivateData`。
+3. **恢复数据版本兼容**：新版脚本默认写出更紧凑的 `v2` 恢复数据（需使用新版脚本执行 `--restore`），同时完全兼容还原旧版脚本生成的 `v1` 文件。Lightroom、Adobe DNG Converter 等软件另存时可能改写或移除 `DNGPrivateData`；需要使用 `--restore` 时，请保留脚本直接写出的 DNG。
 
 ---
 
 ## 许可与致谢
 
-- 本项目采用 [Apache-2.0](LICENSE) 协议开源。
+- 本项目采用 [Apache-2.0](LICENSE) 协议开源。内嵌的 NEON / AVX2 代码来自同一许可的 `rawmax840-asm`。
 - 本项目为独立第三方工具，与 OPPO 无任何关联。脚本始终输出新文件且不修改原图，但批量处理前仍建议备份原始 DNG。
 - 欢迎在 [Issues](https://github.com/21Z121Z1/OPPO-RAW-MAX-Patch/issues) 反馈问题或提交未覆盖机型的样本情况。
 - 示例对比图使用 [FilmDragon](https://github.com/MixroTao/FilmDragon) 渲染为 HDR AVIF。
