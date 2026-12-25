@@ -4,7 +4,7 @@
 
 - 应用名：**集团影像能力**（`app_name`）
 - applicationId / namespace：`com.imaging.capability`
-- 版本：`1.1.0`（versionCode `3`）
+- 版本：`1.0.0`（versionCode `4`）
 - 形态：自包含 Gradle 工程（本目录为工程根，Android 模块在 `app/` 子目录）
 
 ## 功能
