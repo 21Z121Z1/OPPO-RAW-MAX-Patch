@@ -51,6 +51,11 @@ class MainActivity : ComponentActivity() {
     private val sharedUrisState = androidx.compose.runtime.mutableStateOf<List<Uri>>(emptyList())
     private val bottomBarHostState = androidx.compose.runtime.mutableStateOf<CouiBridge.GalleryBottomBarHost?>(null)
 
+    /** First-launch system prompt for full photo library access (granting enables in-app gallery browsing). */
+    private val fullPhotoAccessLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { _ -> }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         com.imaging.capability.ui.components.BackdropBlurSnapshot.registerMainActivity(this)
@@ -61,7 +66,10 @@ class MainActivity : ComponentActivity() {
         com.imaging.capability.ui.components.ShellProgressBridge.scheduleOnAttached(this)
 
         pendingExportSourcePath = savedInstanceState?.getString("export_path")
-        if (savedInstanceState == null) handleViewOrSendIntent(intent)
+        if (savedInstanceState == null) {
+            handleViewOrSendIntent(intent)
+            requestFullPhotoAccessOnFirstLaunch()
+        }
 
         setContent {
             val context = this
@@ -215,6 +223,24 @@ class MainActivity : ComponentActivity() {
         CouiFonts.refreshSystemFontWeight(this)
         applySystemChromeForTheme()
         applyHighRefreshRate()
+    }
+
+    /**
+     * On the very first launch only, ask for full photo library access so the in-app gallery grid
+     * (multi-select + RAW picker morph) is ready immediately.  If denied, the existing
+     * Photo Picker / SAF menu keeps working; we never re-prompt automatically on later launches.
+     */
+    private fun requestFullPhotoAccessOnFirstLaunch() {
+        val prefs = getSharedPreferences(FIRST_LAUNCH_PREFS, MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_PHOTO_ACCESS_REQUESTED, false)) return
+        prefs.edit().putBoolean(KEY_PHOTO_ACCESS_REQUESTED, true).apply()
+        if (SeamlessMotionPrefs.hasFullPhotoPermission(this)) return
+        val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
+        } else {
+            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+        fullPhotoAccessLauncher.launch(permissions)
     }
 
     /**
@@ -411,5 +437,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val DEMO_NOTIF_ID = 42099
+        private const val FIRST_LAUNCH_PREFS = "imaging_capability_first_launch"
+        private const val KEY_PHOTO_ACCESS_REQUESTED = "full_photo_access_requested"
     }
 }

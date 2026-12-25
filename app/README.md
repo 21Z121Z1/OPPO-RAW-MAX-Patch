@@ -13,6 +13,7 @@
 - **OPPO RAW Max 可逆去噪**：正向可逆降噪并写入 RMAXBAY2 恢复载荷（`DNGPrivateData` tag 50740），支持 `--restore` 语义逐 bit 还原原始 Bayer 并校验 SHA-256。
 - **内嵌预览**：主预览与 HDR Gain Map 可选「无损 JPEG XL 预览 / 保持原始 JPEG / 移除预览」；兼容的 JPEG 走 JPEG Lossless Transcoding（可字节级还原原始 JPEG），特殊变体回退像素级无损 JPEG XL。
 - **队列与通知**：前台服务（`mediaProcessing`）批量处理，支持实时进度通知 / Android Live Updates（API 36+，旧系统使用标准进度通知）。
+- **首次启动权限**：首次启动自动请求全部照片图库权限（Android 13+ 为 `READ_MEDIA_IMAGES`，Android 11–12 为 `READ_EXTERNAL_STORAGE`），用于应用内相册浏览与多选；仅首次启动请求一次，拒绝后仍可使用系统 Photo Picker / SAF 导入。
 - **ColorOS 17 视觉**：磨砂材质、渐进模糊、预测性返回、共享元素式变形容器与相册多选；非 ColorOS 设备有 Compose 近似回退。
 
 ## 环境要求
