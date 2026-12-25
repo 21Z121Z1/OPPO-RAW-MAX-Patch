@@ -1,0 +1,56 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle translucent optical sensor plate inside viewfinder -->
+    <path
+        android:fillColor="#24FFFFFF"
+        android:pathData="M47.5,39.5 H60.5 A8,8 0 0,1 68.5,47.5 V60.5 A8,8 0 0,1 60.5,68.5 H47.5 A8,8 0 0,1 39.5,60.5 V47.5 A8,8 0 0,1 47.5,39.5 Z" />
+
+    <!-- Precision 4-corner DNG viewfinder brackets -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#F2FFFFFF"
+        android:strokeWidth="3.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M32,46.2 V40 A8,8 0 0,1 40,32 H46.2" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#F2FFFFFF"
+        android:strokeWidth="3.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M61.8,32 H68 A8,8 0 0,1 76,40 V46.2" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#F2FFFFFF"
+        android:strokeWidth="3.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M76,61.8 V68 A8,8 0 0,1 68,76 H61.8" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#F2FFFFFF"
+        android:strokeWidth="3.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M46.2,76 H40 A8,8 0 0,1 32,68 V61.8" />
+
+    <!-- Lossless diagonal converging compression dual arrows -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="4.0"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M66.2,41.8 L56.6,51.4 M56.6,44.4 V51.4 H63.6" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="4.0"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M41.8,66.2 L51.4,56.6 M51.4,63.6 V56.6 H44.4" />
+</vector>

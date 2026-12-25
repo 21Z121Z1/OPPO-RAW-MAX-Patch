@@ -224,3 +224,7 @@ __marimo__/
 
 # macOS
 .DS_Store
+
+# Android app: keep stripped libjxl prebuilt archives (Python "lib/" rule would ignore them)
+!app/app/src/main/cpp/core/prebuilt/android/arm64-v8a/jxljt/lib/
+!app/app/src/main/cpp/core/prebuilt/android/arm64-v8a/jxljt/lib/*.a

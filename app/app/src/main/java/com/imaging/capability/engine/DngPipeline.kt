@@ -1,0 +1,1008 @@
+package com.imaging.capability.engine
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import com.imaging.capability.data.JobRepository
+import com.imaging.capability.data.PreviewMode
+import com.imaging.capability.data.TaskItem
+import io.rawjxl.RawJxl
+import io.rawjxl.RawJxlException
+import io.rawjxl.RawJxlExt
+import io.rawjxl.RawJxlJt
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.security.MessageDigest
+import java.util.Locale
+import kotlinx.coroutines.CancellationException
+
+/**
+ * End-to-end DNG -> DNG 1.7.1 JPEG XL pipeline integrating:
+ *  - Optional OPPO RawMax bit-exact reverse denoise (--restore) with orig_sha SHA-256 verification
+ *  - Default forward OPPO reversible denoise (auto profile matching + self-verify; falls back cleanly to clean==orig)
+ *    plus RMAXBAY2 recovery payload in DNGPrivateData (tag 50740) so orig is bit-exact recoverable
+ *  - Lossless JPEG XL RAW encoding (self-developed v7-fast math coder, JXLDistance=0, Adobe NewRawImageDigest)
+ *  - Embedded JPEG preview tri-state: JXL_LOSSLESS / KEEP_ORIGINAL / REMOVE
+ *  - JXL_LOSSLESS HDR preservation: primary & Gain Map JPEGs use JPEG Lossless Transcoding
+ *    (VarDCT coefficient-level recompression + jbrd, restoring byte-identical original JPEGs),
+ *    embedded as single-tile JPEG XL containers with ISO 21496-1 metadata (tag 52557), XMP & Display P3 ICC;
+ *    unsupported JPEG variants fall back cleanly to pixel-space lossless JPEG XL.
+ */
+object DngPipeline {
+
+    fun interface ProgressReporter {
+        fun onProgress(phase: String, overallPercent: Int, phasePercent: Float, speedText: String)
+    }
+
+    private class GainMapPending(
+        val jxlBytes: ByteArray,
+        val width: Int,
+        val height: Int,
+        val spp: Int,
+        val isoPayload: ByteArray?,
+        val gmXmp: ByteArray?,
+        val gmIcc: ByteArray?,
+        val note: String,
+    )
+
+    private class PipelineNote(val text: String, val isWarning: Boolean = false)
+
+    fun processOne(context: Context, task: TaskItem, reporter: ProgressReporter, isCancelled: () -> Boolean): TaskItem {
+        val t0 = System.currentTimeMillis()
+        val repo = (context.applicationContext as com.imaging.capability.RawJxlApp).repo
+        val notes = arrayListOf<PipelineNote>()
+        val report = StringBuilder()
+        val inputSize = task.input.sizeBytes
+
+        // Stage URI into local regular file for reliable positional pread() by core C++ library
+        reporter.onProgress("读取源文件", 1, 0f, "")
+        val stagingDir = File(context.filesDir, "staging").apply { mkdirs() }
+        val stagingFile = File(stagingDir, "in_${task.id}.dng")
+
+        var thumbOutPath: String? = task.input.thumbCachePath
+        var previewSummary = ""
+        var hdrSummary = ""
+        var restoreDone = false
+        var restoreSha: String? = null
+        var outputBytes = 0L
+        var outputPath: String? = null
+        var outFileToCleanup: File? = null
+        var succeeded = false
+
+        try {
+            copyUriToFile(context, Uri.parse(task.input.uriString), stagingFile)
+            val inFileSize = stagingFile.length()
+            report.appendLine("输入: ${task.input.displayName}")
+            report.appendLine("原始大小: ${fmtBytes(inFileSize.toLong())}")
+            ensureNotCancelled(isCancelled)
+
+            var workingPixels: ShortArray
+            var width = 0
+            var height = 0
+            var tagBundle: RawJxl.TagBundle? = null
+            var payloadForRestore: ByteArray? = null
+            var selectedIfd0Jpeg: RawJxl.OwnedPreview? = null
+            var split: UltraHdrJpeg.UltraHdrSplit? = null
+            var bpsTag = 16
+            var photometricRaw = 32803
+
+            val inPfd = ParcelFileDescriptor.open(stagingFile, ParcelFileDescriptor.MODE_READ_ONLY)
+            val fd = inPfd.detachFd()
+            try {
+                val info = RawJxl.inspectFd(fd)
+                width = info.width
+                height = info.height
+                bpsTag = if (info.bitsPerSample in 8..16) info.bitsPerSample else 16
+                photometricRaw = info.photometric
+                report.appendLine("源 RAW 信息: ${width}×${height}, Compression=${info.compression}, Photometric=${info.photometric}, BPS=$bpsTag, tile=${info.tileWidth}×${info.tileLength}, rawInIFD0=${info.rawIsIfd0}, hasPrivateData=${info.hasPrivateData}")
+
+                if (info.compression == 52546) {
+                    throw RawJxlException(-7, "该文件已是 JPEG XL 编码的 DNG，无需重复压缩。请选择原始 RAW 或未压缩 DNG 文件。")
+                }
+
+                // Read metadata & private payload while fd open
+                tagBundle = RawJxl.collectTagsFd(fd)
+                if (info.hasPrivateData) {
+                    payloadForRestore = try { RawJxl.readPrivateFd(fd) } catch (_: RawJxlException) { null }
+                }
+
+                // Handle restore prerequisites before heavy Bayer decode
+                if (task.config.enableRestore && payloadForRestore == null) {
+                    if (task.config.skipIfMissingPayload) {
+                        notes.add(PipelineNote("未找到 DNGPrivateData (tag 50740) 恢复载荷，按设置跳过还原原始噪点，继续正常转换", true))
+                    } else {
+                        throw RawJxlException(-5, "该文件缺少还原原始噪点所需的恢复数据（相机直出 RAW 无需开启此项）。已中止写入以保护数据；请在设置中关闭「还原原始噪点」，或开启「缺少还原数据时跳过」后重试。")
+                    }
+                }
+
+                // Extract previews (pure byte arrays; no large pixel decode yet)
+                val previews = try { RawJxl.extractPreviewsFd(fd) } catch (_: Throwable) { emptyArray<RawJxl.OwnedPreview>() }
+                selectedIfd0Jpeg = previews.firstOrNull { it.sourceKind == 0 && it.compression == 7 }
+                    ?: previews.filter { it.compression == 7 }.maxByOrNull { it.width.toLong() * it.height.toLong() }
+
+                if (selectedIfd0Jpeg != null) {
+                    try {
+                        val s = UltraHdrJpeg.splitStrip(selectedIfd0Jpeg!!.bytes)
+                        split = s
+                        report.appendLine("IFD0 预览 strip: ${selectedIfd0Jpeg!!.width}×${selectedIfd0Jpeg!!.height}, 共 ${fmtBytes(s.lengthBytes().toLong())}, 主 JPEG EOI 长 ${fmtBytes(s.primaryJpeg.size.toLong())}, Gain Map: ${if (s.gainMapJpeg != null) "${s.gainMapWidth}×${s.gainMapHeight} (${fmtBytes(s.gainMapJpeg!!.size.toLong())}) 来源=${s.gainMapSource}" else "无"}")
+                    } catch (e: Exception) {
+                        notes.add(PipelineNote("解析内嵌 JPEG 结构遇到非标准布局（${e.message}），将按基础预览模式安全处理", true))
+                    }
+                }
+
+                reporter.onProgress("解析 RAW 图像", 8, 5f, "")
+                ensureNotCancelled(isCancelled)
+                val rawImg = RawJxl.readRawU16Fd(fd)
+                workingPixels = rawImg.pixels
+                report.appendLine("RAW 解码完成: ${fmtBytes((width.toLong() * height * 2L))} Bayer 原始像素")
+            } finally {
+                try { RawJxl.closeFd(fd) } catch (_: Throwable) {}
+                try { inPfd.close() } catch (_: Throwable) {}
+            }
+
+            // Step 2: Optional OPPO reverse denoise (--restore direction)
+            if (task.config.enableRestore && payloadForRestore != null) {
+                ensureNotCancelled(isCancelled)
+                reporter.onProgress("还原原始噪点", 24, 10f, "校验数据完整性")
+                val restoreStart = System.currentTimeMillis()
+                val rr = RawJxl.oppoRestore(workingPixels, width, height, payloadForRestore!!)
+                workingPixels = rr.originalBayer // old clean array eligible for GC
+                restoreDone = true
+                restoreSha = rr.sha256Hex
+                val dt = (System.currentTimeMillis() - restoreStart) / 1000.0
+                report.appendLine("还原原始噪点: 成功 (${String.format(Locale.US, "%.2f", dt)} s)，恢复原始 Bayer；orig_sha SHA-256 校验通过: $restoreSha")
+                check(rr.originalBayer.size == width * height) { "restore output pixel count mismatch" }
+                if (!task.config.keepPrivateData) {
+                    notes.add(PipelineNote("已还原为原始 Bayer，且已按你的设置移除 DNGPrivateData 恢复载荷", false))
+                }
+            } else if (!task.config.enableRestore) {
+                reporter.onProgress("准备图像优化", 26, 0f, "")
+            }
+
+            ensureNotCancelled(isCancelled)
+
+            // Step 2.5: Forward reversible denoise (backend v3) + consistent tag 50740 payload pairing.
+            // - Fresh CFA Bayer (not --restore'd): run OPPO forward reversible denoise (forceBranch=0 auto profile,
+            //   internal orig_sha self-verification ON). clean + payload recovers orig bit-for-bit via oppoRestore.
+            // - Explicit --restore to original noisy orig: keep orig pixels in JPEG XL and write a self-consistent mode=0
+            //   identity payload (instead of the old clean->orig payload which mismatched stored orig pixels).
+            var effectivePrivate: ByteArray? = null
+            if (restoreDone) {
+                if (task.config.keepPrivateData) {
+                    ensureNotCancelled(isCancelled)
+                    val idStart = System.currentTimeMillis()
+                    val idDen = RawJxl.oppoDenoise(
+                        workingPixels, width, height,
+                        RawJxl.DenoiseOptions(forceGen = "OTHER", skipSelfVerify = false),
+                    )
+                    workingPixels = idDen.clean
+                    effectivePrivate = idDen.payload
+                    val dt = (System.currentTimeMillis() - idStart) / 1000.0
+                    report.appendLine("已写入自洽的恒等恢复载荷 (mode=0, clean==orig, ${fmtBytes(effectivePrivate!!.size.toLong())}，自验耗时 ${String.format(Locale.US, "%.2f", dt)} s)：保证 DNGPrivateData 与实际存储的 orig 像素严格配对（旧版直接保留 clean->orig 载荷会导致像素与载荷错位）")
+                } else {
+                    notes.add(PipelineNote("已还原为原始 Bayer 且 keepPrivateData=false，未写入 tag 50740", false))
+                }
+            } else if (photometricRaw == 32803 || findTag(rawTagsList(tagBundle), 33422) != null) {
+                ensureNotCancelled(isCancelled)
+                reporter.onProgress("可逆去噪处理", 27, 5f, "自动匹配机型参数")
+                val denOpts = buildDenoiseOptionsFromTags(tagBundle)
+                val denStart = System.currentTimeMillis()
+                val den = try {
+                    RawJxl.oppoDenoise(workingPixels, width, height, denOpts)
+                } catch (e: Exception) {
+                    notes.add(PipelineNote("正向可逆降噪异常（${e.message}），已安全回退为原始 Bayer 直接 JPEG XL 数学无损压缩", true))
+                    null
+                }
+                val dt = (System.currentTimeMillis() - denStart) / 1000.0
+                if (den != null) {
+                    workingPixels = den.clean
+                    val reasonNames = mapOf(
+                        0 to "模型命中", 1 to "尺寸不符", 2 to "非支持机型或焦距", 3 to "黑电平模型不匹配",
+                        4 to "相位预检未过", 5 to "低相关 corr<0.08", 6 to "profile未命中", 7 to "自验保护回退",
+                    )
+                    val modeDesc = when (den.info.mode) {
+                        1 -> "profile 模型降噪"
+                        2 -> "field 相位模型降噪"
+                        else -> "无损直通 clean==orig"
+                    }
+                    val denLine = "正向可逆降噪: mode=${den.info.mode} ($modeDesc)，gen=${den.info.gen} profile=${den.info.profileTag}，" +
+                        "shift=${String.format(Locale.US, "%.2f", den.info.shift)} corr=${String.format(Locale.US, "%.4f", den.info.correlation)}，" +
+                        "fallbackReason=${den.info.fallbackReason} (${reasonNames[den.info.fallbackReason] ?: "其他"})，" +
+                        "耗时 ${String.format(Locale.US, "%.2f", dt)} s（含库内逐 bit 还原自验），载荷 ${fmtBytes(den.info.payloadSize)}，改动像素 ${den.info.diffPixels}"
+                    report.appendLine(denLine)
+                    if (task.config.keepPrivateData) {
+                        effectivePrivate = den.payload
+                        report.appendLine("可逆边界说明: JPEG XL -d 0 对降噪后 clean 严格数学无损（官方 djxl 解码误差为 0）；传感器原始噪声 orig 通过 clean + tag 50740 载荷由 oppoRestore 逐 bit 还原")
+                    } else {
+                        effectivePrivate = null
+                        if (den.info.mode != 0) {
+                            notes.add(PipelineNote("keepPrivateData=false 已按设置不写入降噪恢复载荷：输出为降噪后 clean 的无损 JPEG XL，但不再附带恢复原始传感器噪声的载荷", true))
+                        }
+                    }
+                } else {
+                    effectivePrivate = null
+                }
+            } else {
+                effectivePrivate = null
+            }
+
+            // Step 3: Build preview IFD & GainMap JPEG XL per preview mode
+            val rawTags = tagBundle?.raw ?: emptyArray()
+            val exifTags = tagBundle?.exif ?: emptyArray()
+            val baseIfd0Tags = tagBundle?.ifd0 ?: emptyArray()
+
+            var ifd0Image: RawJxl.ImageBlob? = null
+            var ifd0ExtraTags: Array<RawJxl.Tag> = baseIfd0Tags
+            var previewExtraTags: Array<RawJxl.Tag> = emptyArray()
+            var gmPending: GainMapPending? = null
+            val s = split
+
+            when (task.config.previewMode) {
+                PreviewMode.JXL_LOSSLESS -> {
+                    val jtOutcome = if (selectedIfd0Jpeg != null && s != null && s.isDisplayablePrimary) {
+                        tryJpegTranscodePreview(
+                            s = s,
+                            baseIfd0Tags = baseIfd0Tags,
+                            encodeGainMap = task.config.encodeGainMapToJxl,
+                            context = context,
+                            taskId = task.id,
+                            reporter = reporter,
+                        )
+                    } else null
+
+                    if (jtOutcome != null) {
+                        ifd0Image = jtOutcome.ifd0Image
+                        ifd0ExtraTags = jtOutcome.ifd0Tags
+                        previewExtraTags = emptyArray()
+                        gmPending = jtOutcome.gmPending
+                        previewSummary = jtOutcome.previewSummary
+                        hdrSummary = jtOutcome.hdrSummary
+                        jtOutcome.thumbPath?.let { thumbOutPath = it }
+                        notes.addAll(jtOutcome.notes)
+                        report.appendLine(jtOutcome.previewSummary)
+                        if (gmPending != null || hdrSummary.isNotEmpty()) report.appendLine(hdrSummary)
+                    } else if (selectedIfd0Jpeg != null && s != null && s.isDisplayablePrimary) {
+                        reporter.onProgress("压缩内嵌预览图", 30, 0f, "无损 JPEG XL")
+                        val pBytes = s.primaryJpeg
+                        // Decode into standard sRGB so raw RGBA bytes encoded as sRGB JPEG XL match the declared sRGB colorspace
+                        // (camera primary JPEG is Display P3; without explicit target colorSpace, raw bytes would be P3 values labeled sRGB).
+                        val srgbSpace = android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB)
+                        val opts = BitmapFactory.Options().apply {
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                            inPreferredColorSpace = srgbSpace
+                            inScaled = false
+                        }
+                        val decoded = BitmapFactory.decodeByteArray(pBytes, 0, pBytes.size, opts)
+                            ?: throw RawJxlException(-5, "BitmapFactory 无法解码内嵌主 JPEG 预览")
+
+                        var pw = decoded.width
+                        var ph = decoded.height
+                        val bmp = if (decoded.config != Bitmap.Config.ARGB_8888) {
+                            val c = decoded.copy(Bitmap.Config.ARGB_8888, false)
+                            decoded.recycle()
+                            c
+                        } else decoded
+
+                        val pJxlStart = System.currentTimeMillis()
+                        val pJxl = RawJxlExt.encodeBitmapJxl(
+                            bmp, 3,
+                            task.config.effort.coerceIn(1, 2), 1, 0, -1, 1, false,
+                        )
+                        val encSec = (System.currentTimeMillis() - pJxlStart) / 1000.0
+                        pw = bmp.width
+                        ph = bmp.height
+
+                        // Build lightweight result preview JPEG from decoded pixels for in-app viewing (since system gallery can't decode JPEG XL preview)
+                        thumbOutPath = savePreviewThumb(bmp, context, task.id) ?: thumbOutPath
+                        bmp.recycle()
+
+                        ifd0Image = RawJxl.ImageBlob(
+                            width = pw, height = ph, bitsPerSample = 8, compression = 52546,
+                            samplesPerPixel = 3, photometric = 2, newSubFileType = 1, data = pJxl,
+                        )
+
+                        // IFD0 extra tags: preserve camera matrix / model / orientation from original IFD0, avoid stale Display-P3 ICC or HDR ColorimetricReference mismatch on sRGB JPEG XL preview
+                        val filteredIfd0 = baseIfd0Tags.filter { it.tag != 34675 && it.tag != 50879 && it.tag != 700 }.toMutableList()
+                        // Orientation consistency: BitmapFactory does not apply EXIF rotation, so original SOF orientation matches original tag 274.
+                        // Defensive check: if decoded bitmap dimension swapped vs SOF, force Orientation=1.
+                        if (pw != s.primaryWidth || ph != s.primaryHeight) {
+                            val idx = filteredIfd0.indexOfFirst { it.tag == 274 }
+                            val orientTag = RawJxl.Tag(274, 3, byteArrayOf(1, 0))
+                            if (idx >= 0) filteredIfd0[idx] = orientTag else filteredIfd0.add(orientTag)
+                            notes.add(PipelineNote("预览解码尺寸与原 SOF 存在交换，已同步将 Orientation 设为 1", true))
+                        }
+                        // Clean XMP: strip JPEG Container:Directory & hdrgm version pointers, keep standard XMP fields
+                        val cleanXmp: ByteArray? = s.primaryXmp?.let { UltraHdrJpeg.cleanPrimaryXmpForJxl(it) }
+                        if (cleanXmp != null && cleanXmp.isNotEmpty()) {
+                            filteredIfd0.add(RawJxl.Tag(700, 1, cleanXmp))
+                        }
+                        ifd0ExtraTags = filteredIfd0.toTypedArray()
+                        previewExtraTags = emptyArray()
+
+                        val pLine = "IFD0 主预览: RGB8 数学无损 JPEG XL ${pw}×${ph}（sRGB 色彩空间，解码后像素无损） (${fmtBytes(pJxl.size.toLong())}，编码耗时 ${String.format(Locale.US, "%.2f", encSec)} s)"
+
+                        // HDR Gain Map -> lossless JPEG XL piGainMap SubIFD
+                        if (task.config.encodeGainMapToJxl && s.gainMapJpeg != null) {
+                            ensureNotCancelled(isCancelled)
+                            reporter.onProgress("压缩 HDR 增益图", 42, 0f, "保留高动态范围")
+                            val gmDecoded = BitmapFactory.decodeByteArray(s.gainMapJpeg!!, 0, s.gainMapJpeg!!.size, opts)
+                                ?: throw RawJxlException(-5, "Gain Map JPEG 解码失败")
+                            val gmBmp = if (gmDecoded.config != Bitmap.Config.ARGB_8888) {
+                                val c = gmDecoded.copy(Bitmap.Config.ARGB_8888, false)
+                                gmDecoded.recycle()
+                                c
+                            } else gmDecoded
+
+                            val isoSummary = UltraHdrJpeg.parseIsoSummary(s.isoPayload)
+                            val gmSpp = when {
+                                isoSummary != null -> if (isoSummary.isMultiChannel) 3 else 1
+                                else -> 3 // Without ISO metadata to declare channel count, preserve all 3 decoded channels losslessly
+                            }
+                            val gmJxl = RawJxlExt.encodeBitmapJxl(
+                                gmBmp, gmSpp,
+                                task.config.effort.coerceIn(1, 2), 1, 0, -1, 1, false,
+                            )
+                            val gw = gmBmp.width
+                            val gh = gmBmp.height
+                            gmBmp.recycle()
+
+                            val isoDesc = if (s.isoPayload != null) {
+                                val hs = if (isoSummary?.alternateHdrHeadroom != null) String.format(Locale.US, " (alternate HDR headroom=%.5f, isMultichannel=${isoSummary.isMultiChannel})", isoSummary.alternateHdrHeadroom) else ""
+                                "${s.isoPayload.size} B 原样写入 tag 52557 (ttUndefined)$hs"
+                            } else {
+                                "未找到 >=21B 的完整 ISO 21496-1 GainMapMetadata 块（可能仅有 4B 版本头），未写 tag 52557；GM 像素与可用 XMP/ICC 仍已保留"
+                            }
+                            notes.add(PipelineNote(isoDesc, s.isoPayload == null))
+
+                            val gmLine = "HDR Gain Map: 原 ${s.gainMapWidth}×${s.gainMapHeight} JPEG (${fmtBytes(s.gainMapJpeg!!.size.toLong())}) → 无损 JPEG XL " +
+                                (if (gmSpp == 1) "Gray8" else "RGB8") + " ${gw}×${gh} (${fmtBytes(gmJxl.size.toLong())})，挂载为 SubIFD (NewSubFileType=33 sfPreviewGainMap, Photometric=52553 piGainMap, Compression=52546)，$isoDesc" +
+                                (if (s.gmXmp != null && s.gmXmp.isNotEmpty()) "，保留 GM XMP (${s.gmXmp.size} B)" else "") +
+                                (if (s.gmIcc != null && s.gmIcc.isNotEmpty()) "，保留 GM ICC (${s.gmIcc.size} B)" else "")
+
+                            previewSummary = pLine
+                            hdrSummary = gmLine
+                            gmPending = GainMapPending(gmJxl, gw, gh, gmSpp, s.isoPayload, s.gmXmp, s.gmIcc, gmLine)
+                            report.appendLine(pLine)
+                            report.appendLine(gmLine)
+                        } else {
+                            previewSummary = pLine + (if (s.gainMapJpeg != null) "（HDR Gain Map 转 JPEG XL 开关已关闭，未内嵌 Gain Map）" else "（源图无内嵌 Gain Map）")
+                            hdrSummary = if (s.gainMapJpeg != null) "主图已转 JPEG XL；Gain Map 按开关未嵌入（HDR 容器不再完整）" else "主图已转无损 JPEG XL，源图无 Gain Map"
+                            report.appendLine(previewSummary)
+                            if (s.gainMapJpeg != null) notes.add(PipelineNote("你关闭了 Gain Map 转 JPEG XL 选项：此 JPEG XL 预览模式下源图的 Gain Map 未被内嵌", true))
+                        }
+                    } else {
+                        // Graceful fallback: no displayable JPEG preview found
+                        ifd0Image = null
+                        ifd0ExtraTags = baseIfd0Tags.filter { it.tag != 34675 && it.tag != 50879 }.toTypedArray()
+                        previewExtraTags = emptyArray()
+                        val why = if (s != null && !s.isDisplayablePrimary && s.primaryJpeg.isNotEmpty()) "内嵌预览为 LJPEG (SOF3) 或非基线可解码 JPEG，BitmapFactory 不可解" else "源文件没有可用的独立内嵌 JPEG 预览"
+                        val msg = "$why，已优雅回退为「无内嵌预览」（RAW 置于 IFD0），未中断主 RAW 无损压缩"
+                        previewSummary = msg
+                        hdrSummary = "无内嵌预览（已回退）"
+                        notes.add(PipelineNote(msg, true))
+                        report.appendLine(msg)
+                    }
+                }
+
+                PreviewMode.KEEP_ORIGINAL -> {
+                    if (selectedIfd0Jpeg != null) {
+                        // Keep 100% original single-strip bytes (includes Ultra HDR Gain Map JPEG appended after primary EOI!)
+                        val pv = selectedIfd0Jpeg!!
+                        val origIfd0Off = TiffSubIfdInjector.readFirstIfdOffset(stagingFile)
+                        val scalars = TiffSubIfdInjector.readIfdScalarLongs(stagingFile, origIfd0Off, setOf(262, 277, 258, 530))
+                        val photo = scalars[262]?.firstOrNull()?.toInt() ?: 6
+                        val spp = scalars[277]?.firstOrNull()?.toInt()?.coerceIn(1, 4) ?: 3
+                        val bps = scalars[258]?.firstOrNull()?.toInt() ?: 8
+                        val pvSub = scalars[530]
+                        previewExtraTags = if (pvSub != null && pvSub.size >= 2) {
+                            val bb = java.nio.ByteBuffer.allocate(4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                            bb.putShort(pvSub[0].toShort()); bb.putShort(pvSub[1].toShort())
+                            arrayOf(RawJxl.Tag(530, 3, bb.array()))
+                        } else emptyArray()
+
+                        ifd0Image = RawJxl.ImageBlob(
+                            width = pv.width, height = pv.height, bitsPerSample = bps, compression = 7,
+                            samplesPerPixel = spp, photometric = photo, newSubFileType = 1, data = pv.bytes,
+                        )
+                        ifd0ExtraTags = baseIfd0Tags
+                        previewSummary = "IFD0 原内嵌 JPEG strip 原样保留 (${fmtBytes(pv.bytes.size.toLong())})，Photometric=$photo, SPP=$spp"
+                        hdrSummary = if (s?.gainMapJpeg != null) {
+                            "HDR 容器 100% 字节不变：主 JPEG + Gain Map JPEG + MPF + XMP(Container:Directory/hdrgm) + ISO 21496-1 APP2 + ICC 完整保留在 IFD0 strip 内"
+                        } else {
+                            "原内嵌 JPEG 保持不变"
+                        }
+                        report.appendLine(previewSummary)
+                        report.appendLine(hdrSummary)
+                        // Also make a displayable preview thumb from primary JPEG for in-app browsing
+                        val tb = decodeSampled(pBytesOrNull(s, pv.bytes), 2)
+                        if (tb != null) {
+                            thumbOutPath = savePreviewThumb(tb, context, task.id) ?: thumbOutPath
+                            tb.recycle()
+                        }
+                    } else {
+                        ifd0Image = null
+                        ifd0ExtraTags = baseIfd0Tags
+                        previewExtraTags = emptyArray()
+                        val msg = "源文件无独立内嵌 JPEG 预览，「保持不变」无预览可保留，已自动将 RAW 置于 IFD0"
+                        notes.add(PipelineNote(msg, true))
+                        previewSummary = msg
+                        hdrSummary = "无内嵌预览"
+                        report.appendLine(msg)
+                    }
+                }
+
+                PreviewMode.REMOVE -> {
+                    ifd0Image = null
+                    // RAW promoted to IFD0: IFD0 tags (Make/Model/ColorMatrix1/UniqueCameraModel etc.) still needed on IFD0 by DNG readers
+                    ifd0ExtraTags = baseIfd0Tags.filter { it.tag != 34675 }.toTypedArray()
+                    previewExtraTags = emptyArray()
+                    previewSummary = "去除全部内嵌预览（RAW 位于 IFD0，NewSubFileType=0）"
+                    hdrSummary = if (s?.gainMapJpeg != null) "已随内嵌 JPEG 预览一并去除 Gain Map（已在设置说明中告知）" else "无内嵌预览"
+                    notes.add(PipelineNote("「去除预览」模式会连同内嵌 JPEG 中的 Gain Map 一并去除", s?.gainMapJpeg != null))
+                    report.appendLine(previewSummary)
+                }
+            }
+
+            ensureNotCancelled(isCancelled)
+            // Map UI's two-level effort chips to v7-fast best tiers:
+            // UI "Effort 1 · 极速" -> internal effort=2 (WP + 300 leaves, near-e10 ratio at ~0.5s/12MP),
+            // UI "Effort 2 · 更小" -> internal effort=4 (max effort, WP + 450 leaves, smallest self-developed ratio).
+            val rawJxlEffort = if (task.config.effort <= 1) 2 else 4
+            val effortLabel = if (task.config.effort <= 1) "快速档位" else "优先减小体积"
+            reporter.onProgress("无损压缩 RAW", 54, 0f, effortLabel)
+
+            val outDir = repo.outputDirectory()
+            val baseName = task.input.displayName.substringBeforeLast('.', task.input.displayName).ifBlank { "RAW" }
+            var outFile = File(outDir, "${baseName}_${task.config.modeTag()}.dng")
+            var suffix = 1
+            while (outFile.exists()) {
+                outFile = File(outDir, "${baseName}_${task.config.modeTag()}_$suffix.dng")
+                suffix++
+            }
+
+            val writeStart = System.currentTimeMillis()
+            val rawInIfd0 = ifd0Image == null
+            val rif = if (task.config.useRifCif2) 2 else 1
+            val cif = rif
+
+            val opts = RawJxl.WriteOptions(
+                width = width,
+                height = height,
+                // 2048x2048 JPEG XL tiles: 12 tiles on 50MP -> full 8-core write parallelism (~2.6s on X9U)
+                // without per-tiny-tile MA-tree serial overhead of 1024/688 tiles; verified by Adobe dng_validate.
+                tileWidth = 2048,
+                tileLength = 2048,
+                rowInterleave = rif,
+                colInterleave = cif,
+                bitsPerSampleTag = bpsTag,
+                photometric = if (photometricRaw > 0) photometricRaw else 32803,
+                rawInIfd0 = rawInIfd0,
+                effort = rawJxlEffort,
+                maxLeaves = 0,
+                groupShift = 2,
+                edgeMode = 0,
+                numThreads = 0,
+                digestPolicy = 0,
+                includeJxlMetaTags = true,
+                ifd0Image = ifd0Image,
+                extraPreview = null,
+                ifd0ExtraTags = ifd0ExtraTags,
+                rawExtraTags = rawTags,
+                previewExtraTags = previewExtraTags,
+                exifIfdTags = exifTags,
+                includeExifSubifd = true,
+                privateData = effectivePrivate,
+                privateOwner = null,
+            )
+
+            // Release preview byte arrays early to keep Java heap low during 100MB Bayer -> JPEG XL encoding
+            previewExtraTags = emptyArray()
+
+            outFileToCleanup = outFile
+            RawJxl.writeDngPath(opts, workingPixels, width, outFile.absolutePath)
+            workingPixels = ShortArray(0) // release 100 MB ShortArray reference before post-checks
+            System.gc()
+
+            val writeSec = (System.currentTimeMillis() - writeStart) / 1000.0
+            report.appendLine("核心 JPEG XL DNG 封装完成: ${fmtBytes(outFile.length())}，耗时 ${String.format(Locale.US, "%.2f", writeSec)} s；v7-fast 内部 effort=$rawJxlEffort, groupShift=2, RIF=$rif, CIF=$cif, JXLDistance=0, NewRawImageDigest 已写入")
+            reporter.onProgress("校验输出文件", 88, 50f, "")
+
+            // Step 4: Append GainMap JPEG XL SubIFD if needed & verify container
+            var injectedInfo = ""
+            if (gmPending != null) {
+                val res = TiffSubIfdInjector.appendGainMapSubIfd(
+                    outFile, gmPending!!.jxlBytes, gmPending!!.width, gmPending!!.height, gmPending!!.spp,
+                    gmPending!!.isoPayload, gmPending!!.gmXmp, gmPending!!.gmIcc,
+                )
+                // Verify GainMap IFD tags & 52557 byte-exactness directly from written file
+                val gmEntries = TiffSubIfdInjector.readEntriesOfIfd(outFile, res.gainMapIfdOffset)
+                val photoInFile = TiffSubIfdInjector.readIfdScalarLongs(outFile, res.gainMapIfdOffset, setOf(262, 254, 259, 277))
+                val tag262 = photoInFile[262]?.firstOrNull()
+                val tag52557 = gmEntries[52557]?.second
+                val isoExact = (gmPending!!.isoPayload == null && tag52557 == null) || (tag52557 != null && gmPending!!.isoPayload!!.contentEquals(tag52557))
+                val subOffsets = TiffSubIfdInjector.readSubIfdOffsets(outFile)
+                check(res.gainMapIfdOffset in subOffsets) { "GainMap IFD offset missing from SubIFDs array" }
+                check(tag262 == 52553L) { "GainMap IFD Photometric mismatch: $tag262" }
+                check(isoExact) { "52557 metadata byte comparison failed" }
+
+                injectedInfo = "后处理校验通过: SubIFDs 共 ${res.totalSubIfds} 个（新增 GainMap IFD @${res.gainMapIfdOffset}，Tile @${res.tileOffset}），52557 字节一致性=$isoExact"
+                report.appendLine(injectedInfo)
+            }
+
+            // Verify RAW compression via inspectFd
+            run {
+                val outInfo = RawJxl.inspectPath(outFile.absolutePath)
+                check(outInfo.compression == 52546) { "输出 RAW Compression 应为 52546 (JPEG XL)，实际 ${outInfo.compression}" }
+                check(outInfo.hasNewRawDigest) { "输出缺少 NewRawImageDigest" }
+                report.appendLine("输出 DNG inspectFd: ${outInfo.width}×${outInfo.height}, Compression=${outInfo.compression} (JPEG XL), rawInIFD0=${outInfo.rawIsIfd0}, hasNewRawDigest=${outInfo.hasNewRawDigest}, DNGPrivateData=${outInfo.hasPrivateData}")
+            }
+
+            outputBytes = outFile.length()
+            outputPath = outFile.absolutePath
+            val totalSec = (System.currentTimeMillis() - t0) / 1000.0
+            val savedPct = if (inFileSize > 0) (1.0 - outputBytes.toDouble() / inFileSize.toDouble()) * 100.0 else 0.0
+            val summaryLine = "完成: ${fmtBytes(inFileSize.toLong())} → ${fmtBytes(outputBytes.toLong())} (${String.format(Locale.US, "%+.1f", -savedPct)}% 体积变化，节省 ${String.format(Locale.US, "%.1f", savedPct)}%)，总耗时 ${String.format(Locale.US, "%.1f", totalSec)} s"
+            report.appendLine(summaryLine)
+            for (n in notes) report.appendLine((if (n.isWarning) "⚠ " else "• ") + n.text)
+
+            // Save report sidecar txt next to DNG for easy sharing/inspection
+            try {
+                File(outDir, outFile.nameWithoutExtension + ".report.txt").writeText(report.toString(), Charsets.UTF_8)
+            } catch (_: Exception) { }
+
+            succeeded = true
+            return task.copy(
+                status = TaskItem.Status.DONE,
+                phase = "已完成",
+                overallPercent = 100,
+                phasePercent = 1f,
+                speedText = "",
+                outputPath = outputPath,
+                outputBytes = outputBytes,
+                originalBytes = inFileSize,
+                restoreDone = restoreDone,
+                restoreSha256 = restoreSha,
+                previewModeUsed = task.config.previewMode.label,
+                hdrSummary = hdrSummary,
+                detailReport = report.toString(),
+                thumbCachePath = thumbOutPath,
+                finishedAt = System.currentTimeMillis(),
+            )
+        } finally {
+            if (!succeeded) {
+                try { outFileToCleanup?.delete() } catch (_: Exception) { }
+            }
+            try { stagingFile.delete() } catch (_: Exception) { }
+        }
+    }
+
+    private fun ensureNotCancelled(isCancelled: () -> Boolean) {
+        if (isCancelled()) throw CancellationException("用户取消任务")
+    }
+
+    private fun rawTagsList(tb: RawJxl.TagBundle?): Array<RawJxl.Tag> = tb?.raw ?: emptyArray()
+
+    private fun findTag(arr: Array<RawJxl.Tag>, tag: Int): RawJxl.Tag? = arr.firstOrNull { it.tag == tag }
+
+    private fun findTagRawThenIfd0(tb: RawJxl.TagBundle?, tag: Int): RawJxl.Tag? {
+        if (tb == null) return null
+        return findTag(tb.raw, tag) ?: findTag(tb.ifd0, tag)
+    }
+
+    private fun tagAscii(t: RawJxl.Tag?): String? {
+        if (t == null || t.data.isEmpty()) return null
+        var end = t.data.indexOf(0).let { if (it < 0) t.data.size else it }
+        while (end > 0 && t.data[end - 1] <= 32.toByte()) end--
+        return String(t.data, 0, end, Charsets.US_ASCII).trim().ifBlank { null }
+    }
+
+    private fun tagFirstInt(t: RawJxl.Tag?): Int? {
+        if (t == null || t.data.isEmpty()) return null
+        val bb = java.nio.ByteBuffer.wrap(t.data).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        return when (t.type) {
+            1, 7 -> bb.get(0).toInt() and 0xFF
+            3 -> bb.getShort(0).toInt() and 0xFFFF
+            4, 13 -> bb.getInt(0)
+            else -> null
+        }
+    }
+
+    /** Mirrors C++ oppo_read_focal_mm (Exif FocalLength tag 37386, RATIONAL num/den). */
+    private fun tagFocalMm(tb: RawJxl.TagBundle?): Double {
+        val t = (tb?.exif?.let { findTag(it, 37386) }) ?: findTagRawThenIfd0(tb, 37386) ?: return 0.0
+        if (t.data.size < 8) return 0.0
+        val bb = java.nio.ByteBuffer.wrap(t.data).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        val num = bb.getInt(0).toLong() and 0xFFFFFFFFL
+        val den = bb.getInt(4).toLong() and 0xFFFFFFFFL
+        return if (den != 0L) num.toDouble() / den.toDouble() else 0.0
+    }
+
+    /** Mirrors C++ oppo_read_black_level_zero exactly (returns false when tag 50714 is absent). */
+    private fun tagBlackLevelZero(tb: RawJxl.TagBundle?): Boolean {
+        if (tb == null) return false
+        for (deltaTag in intArrayOf(50712, 50715, 50716)) {
+            if (findTagRawThenIfd0(tb, deltaTag) != null) return false
+        }
+        val t = findTagRawThenIfd0(tb, 50714) ?: return false
+        if (t.type != 3 && t.type != 4 && t.type != 5) return false
+        if (t.countOrZero() != 1 && t.countOrZero() != 4) return false
+        val count = t.countOrZero()
+        val elemSz = when (t.type) { 3 -> 2; 4 -> 4; else -> 8 }
+        if (t.data.size < elemSz * count) return false
+        val bb = java.nio.ByteBuffer.wrap(t.data).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        if (t.type == 5) {
+            for (k in 0 until count) {
+                val num = bb.getInt(k * 8).toLong() and 0xFFFFFFFFL
+                val den = bb.getInt(k * 8 + 4).toLong() and 0xFFFFFFFFL
+                if (num != 0L || den == 0L) return false
+            }
+            return true
+        }
+        for (i in 0 until elemSz * count) if (t.data[i].toInt() != 0) return false
+        return true
+    }
+
+    private fun RawJxl.Tag.countOrZero(): Int {
+        if (this.type <= 0) return 0
+        val tsz = when (this.type) {
+            3 -> 2
+            4, 13 -> 4
+            5, 10 -> 8
+            else -> 1
+        }
+        return this.data.size / tsz
+    }
+
+    /** Mirrors C++ oppo_read_cfa_id_from_tiff (CFAPattern tag 33422). */
+    private fun tagCfaId(tb: RawJxl.TagBundle?): Int {
+        val t = findTagRawThenIfd0(tb, 33422) ?: return -1
+        if (t.data.size < 4) return -1
+        val p = intArrayOf(t.data[0].toInt() and 0xFF, t.data[1].toInt() and 0xFF, t.data[2].toInt() and 0xFF, t.data[3].toInt() and 0xFF)
+        if (p.any { it > 2 }) return -1
+        val pats = arrayOf(intArrayOf(0, 1, 1, 2), intArrayOf(1, 0, 2, 1), intArrayOf(1, 2, 0, 1), intArrayOf(2, 1, 1, 0))
+        for (k in pats.indices) if (p.contentEquals(pats[k])) return k
+        return -1
+    }
+
+    private fun buildDenoiseOptionsFromTags(tb: RawJxl.TagBundle?): RawJxl.DenoiseOptions {
+        val wl = tagFirstInt(findTagRawThenIfd0(tb, 50717)) ?: 0
+        val cfaId = tagCfaId(tb)
+        return RawJxl.DenoiseOptions(
+            make = tagAscii(findTagRawThenIfd0(tb, 271)),
+            model = tagAscii(findTagRawThenIfd0(tb, 272)),
+            uniqueCameraModel = tagAscii(findTagRawThenIfd0(tb, 50708)),
+            forceGen = null,
+            focalMm = tagFocalMm(tb),
+            whiteLevel = wl,
+            zeroBlackLevel = tagBlackLevelZero(tb),
+            cfaId = cfaId,
+            cfaPattern = null,
+            forceBranch = 0,
+            disableHwSin = false,
+            numThreads = 0,
+            skipSelfVerify = false,
+        )
+    }
+
+    private fun pBytesOrNull(s: UltraHdrJpeg.UltraHdrSplit?, fallback: ByteArray): ByteArray = s?.primaryJpeg ?: fallback
+
+    private fun UltraHdrJpeg.UltraHdrSplit.lengthBytes(): Int =
+        (if (gainMapJpeg != null) primaryJpeg.size + gainMapJpeg.size else primaryJpeg.size)
+
+    // ---------------- JPEG Lossless Transcoding (JPEG Recompression) helpers ----------------
+
+    private class JpegSofInfo(val width: Int, val height: Int, val channels: Int, val precision: Int, val sofMarker: Int)
+
+    private data class JtPreviewOutcome(
+        val ifd0Image: RawJxl.ImageBlob,
+        val ifd0Tags: Array<RawJxl.Tag>,
+        val gmPending: GainMapPending?,
+        val previewSummary: String,
+        val hdrSummary: String,
+        val thumbPath: String?,
+        val notes: List<PipelineNote>,
+    )
+
+    /** Parses JPEG SOF header (unrotated codestream width/height, channel count, sample precision). */
+    private fun jpegSofInfo(jpeg: ByteArray): JpegSofInfo? {
+        if (jpeg.size < 20 || (jpeg[0].toInt() and 0xFF) != 0xFF || (jpeg[1].toInt() and 0xFF) != 0xD8) return null
+        var pos = 2
+        while (pos + 4 <= jpeg.size) {
+            if ((jpeg[pos].toInt() and 0xFF) != 0xFF) { pos++; continue }
+            while (pos < jpeg.size && (jpeg[pos].toInt() and 0xFF) == 0xFF) pos++
+            if (pos >= jpeg.size) return null
+            val marker = jpeg[pos].toInt() and 0xFF
+            pos++
+            if (marker == 0x00) continue
+            if (marker == 0xD8 || marker == 0x01 || marker in 0xD0..0xD7) continue
+            if (marker == 0xD9 || marker == 0xDA) return null
+            if (pos + 2 > jpeg.size) return null
+            val segLen = ((jpeg[pos].toInt() and 0xFF) shl 8) or (jpeg[pos + 1].toInt() and 0xFF)
+            if (segLen < 2 || pos + segLen > jpeg.size) return null
+            if (marker in 0xC0..0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC) {
+                if (segLen < 8) return null
+                val precision = jpeg[pos + 2].toInt() and 0xFF
+                val h = ((jpeg[pos + 3].toInt() and 0xFF) shl 8) or (jpeg[pos + 4].toInt() and 0xFF)
+                val w = ((jpeg[pos + 5].toInt() and 0xFF) shl 8) or (jpeg[pos + 6].toInt() and 0xFF)
+                val ch = jpeg[pos + 7].toInt() and 0xFF
+                if (w > 0 && h > 0) return JpegSofInfo(w, h, ch, precision, marker)
+                return null
+            }
+            pos += segLen
+        }
+        return null
+    }
+
+    /** Extracts ICC profile from JPEG APP2 ICC_PROFILE chunks (supports multi-chunk reassembly). */
+    private fun extractJpegIccProfile(jpeg: ByteArray): ByteArray? {
+        if (jpeg.size < 20) return null
+        val sig = byteArrayOf(0x49, 0x43, 0x43, 0x5F, 0x50, 0x52, 0x4F, 0x46, 0x49, 0x4C, 0x45, 0x00) // "ICC_PROFILE\0"
+        var pos = 2
+        val chunks = hashMapOf<Int, ByteArray>()
+        var expectedTotal = -1
+        while (pos + 4 <= jpeg.size) {
+            if ((jpeg[pos].toInt() and 0xFF) != 0xFF) { pos++; continue }
+            while (pos < jpeg.size && (jpeg[pos].toInt() and 0xFF) == 0xFF) pos++
+            if (pos >= jpeg.size) break
+            val marker = jpeg[pos].toInt() and 0xFF
+            pos++
+            if (marker == 0x00) continue
+            if (marker == 0xD8 || marker == 0x01 || marker in 0xD0..0xD7) continue
+            if (marker == 0xDA || marker == 0xD9) break
+            if (pos + 2 > jpeg.size) break
+            val segLen = ((jpeg[pos].toInt() and 0xFF) shl 8) or (jpeg[pos + 1].toInt() and 0xFF)
+            if (segLen < 2 || pos + segLen > jpeg.size) break
+            if (marker == 0xE2 && segLen >= 16) {
+                val p = pos + 2
+                var match = true
+                for (k in sig.indices) {
+                    if (jpeg[p + k] != sig[k]) { match = false; break }
+                }
+                if (match) {
+                    val seq = jpeg[p + 12].toInt() and 0xFF
+                    val total = jpeg[p + 13].toInt() and 0xFF
+                    if (seq in 1..255 && total >= 1 && seq <= total) {
+                        if (expectedTotal < 0) expectedTotal = total
+                        val dataLen = segLen - 16
+                        val part = ByteArray(dataLen)
+                        System.arraycopy(jpeg, p + 14, part, 0, dataLen)
+                        chunks[seq] = part
+                    }
+                }
+            }
+            pos += segLen
+        }
+        if (chunks.isEmpty()) return null
+        val total = expectedTotal.coerceAtLeast(chunks.keys.maxOrNull() ?: 1)
+        if (chunks.size < total) return null
+        val out = java.io.ByteArrayOutputStream()
+        for (i in 1..total) {
+            val c = chunks[i] ?: return null
+            out.write(c, 0, c.size)
+        }
+        return out.toByteArray()
+    }
+
+    /**
+     * JPEG Lossless Transcoding path for PreviewMode.JXL_LOSSLESS:
+     * Encodes primary JPEG and (optionally) Gain Map JPEG concurrently on native threads directly from
+     * quantized DCT coefficients (VarDCT -d 0 + jbrd), preserving Display P3 ICC, EXIF, quantization tables,
+     * and allowing byte-identical recovery of the original JPEG files. No 50 MP Bitmap decode, no sRGB conversion,
+     * and no preview pixel bloat. Returns null if Base JPEG is unsupported so caller falls back to pixel JPEG XL.
+     */
+    private fun tryJpegTranscodePreview(
+        s: UltraHdrJpeg.UltraHdrSplit,
+        baseIfd0Tags: Array<RawJxl.Tag>,
+        encodeGainMap: Boolean,
+        context: Context,
+        taskId: String,
+        reporter: ProgressReporter,
+    ): JtPreviewOutcome? {
+        val pBytes = s.primaryJpeg
+        val pSof = jpegSofInfo(pBytes) ?: return null
+        if (pSof.precision != 8 || (pSof.channels != 1 && pSof.channels != 3)) return null
+        if (!RawJxlJt.isJpegTranscodable(pBytes)) return null
+
+        val gmBytes = if (encodeGainMap) s.gainMapJpeg else null
+        val gmSof = gmBytes?.let { jpegSofInfo(it) }
+        val gmJtOk = gmBytes != null && gmSof != null && gmSof.precision == 8 &&
+            (gmSof.channels == 1 || gmSof.channels == 3) && RawJxlJt.isJpegTranscodable(gmBytes)
+
+        reporter.onProgress("无损转码预览图", 30, 0f, if (gmJtOk) "含 HDR 增益图" else "")
+        val tJt = System.currentTimeMillis()
+        val pair = RawJxlJt.encodeJpegPairTranscode(pBytes, if (gmJtOk) gmBytes else null, 3) ?: return null
+        val jtSec = (System.currentTimeMillis() - tJt) / 1000.0
+        val pJxl = pair.getOrNull(0) ?: return null
+        if (pJxl.size < 12) return null
+
+        val pw = pSof.width
+        val ph = pSof.height
+        val pChannels = pSof.channels
+        val ifd0Image = RawJxl.ImageBlob(
+            width = pw, height = ph, bitsPerSample = 8, compression = 52546,
+            samplesPerPixel = pChannels, photometric = if (pChannels == 1) 1 else 2, newSubFileType = 1, data = pJxl,
+        )
+
+        // IFD0 tags: keep camera metadata & Orientation (274). Adobe dng_jxl.cpp decodes JPEG XL with
+        // JxlDecoderSetKeepOrientation(1), so pixel raster is unrotated SOF w×h and TIFF Orientation applies once.
+        val filtered = baseIfd0Tags.filter {
+            it.tag != 530 && it.tag != 34675 && it.tag != 700 && it.tag != 50879 && it.tag != 52557
+        }.toMutableList()
+        if (filtered.none { it.tag == 274 }) {
+            filtered.add(RawJxl.Tag(274, 3, byteArrayOf(1, 0)))
+        }
+        val pIcc = extractJpegIccProfile(pBytes)
+        if (pIcc != null && pIcc.isNotEmpty()) {
+            filtered.add(RawJxl.Tag(34675, 7, pIcc))
+        }
+        val cleanXmp: ByteArray? = s.primaryXmp?.let { UltraHdrJpeg.cleanPrimaryXmpForJxl(it) }
+        if (cleanXmp != null && cleanXmp.isNotEmpty()) {
+            filtered.add(RawJxl.Tag(700, 1, cleanXmp))
+        }
+
+        // Fast subsampled thumbnail for in-app result card (no full 50 MP Bitmap allocation).
+        var thumbPath: String? = null
+        val tb = decodeSampled(pBytes, 2)
+        if (tb != null) {
+            try { thumbPath = savePreviewThumb(tb, context, taskId) } finally { tb.recycle() }
+        }
+
+        val pSavedPct = (1.0 - pJxl.size.toDouble() / pBytes.size.toDouble()) * 100.0
+        val pLine = "IFD0 主预览: JPEG 无损重压缩 (JPEG Lossless Transcoding: VarDCT 量化系数无损 + jbrd 原 JPEG 字节级可逆还原) ${pw}×${ph}" +
+            "（原 ${fmtBytes(pBytes.size.toLong())} → ${fmtBytes(pJxl.size.toLong())}，缩小 ${String.format(Locale.US, "%.2f", pSavedPct)}%，" +
+            "容器 JPEG XL 单 tile (Compression=52546, Photometric=${if (pChannels == 1) 1 else 2}, SPP=$pChannels)，" +
+            (if (pIcc != null) "Display P3 ICC ${pIcc.size} B 已保留到 tag 34675 且嵌入 JPEG XL " else "") +
+            "，与 GM 并发转码总耗时 ${String.format(Locale.US, "%.2f", jtSec)} s）"
+
+        val notes = arrayListOf<PipelineNote>()
+        notes.add(PipelineNote("预览与 Gain Map 采用 JPEG 无损重压缩（非像素重编码）：Djxl / JxlDecoder 可逐字节还原相机原始 JPEG（含原 P3 ICC/EXIF/量化表）；旧版只认 JPEG 预览的第三方相册可能不直接预览内嵌 JPEG XL", false))
+
+        var gmPending: GainMapPending? = null
+        var hdrSummary = ""
+        val isoSummary = UltraHdrJpeg.parseIsoSummary(s.isoPayload)
+        val isoDesc = if (s.isoPayload != null) {
+            val hs = if (isoSummary?.alternateHdrHeadroom != null) String.format(Locale.US, " (alternate HDR headroom=%.5f, isMultichannel=${isoSummary.isMultiChannel})", isoSummary.alternateHdrHeadroom) else ""
+            "${s.isoPayload.size} B 原样写入 tag 52557 (ttUndefined)$hs"
+        } else {
+            "未找到 >=21B 的完整 ISO 21496-1 GainMapMetadata 块，未写 tag 52557"
+        }
+
+        if (encodeGainMap && gmBytes != null) {
+            val gmJxl = if (gmJtOk) pair.getOrNull(1) else null
+            if (gmJxl != null && gmSof != null && gmJxl.size >= 12) {
+                val gw = gmSof.width
+                val gh = gmSof.height
+                val gmSpp = gmSof.channels
+                val gmSavedPct = (1.0 - gmJxl.size.toDouble() / gmBytes.size.toDouble()) * 100.0
+                notes.add(PipelineNote(isoDesc, s.isoPayload == null))
+                val gmLine = "HDR Gain Map: JPEG 无损重压缩 ${gw}×${gh} ${if (gmSpp == 1) "Gray8" else "RGB8"}（原 ${fmtBytes(gmBytes.size.toLong())} → ${fmtBytes(gmJxl.size.toLong())}，" +
+                    "缩小 ${String.format(Locale.US, "%.2f", gmSavedPct)}%，并发执行额外耗时≈0；可字节级还原原 GM JPEG）→ piGainMap SubIFD " +
+                    "(NewSubFileType=33, Photometric=52553, Compression=52546, 单 tile 容器)，$isoDesc" +
+                    (if (s.gmXmp != null && s.gmXmp.isNotEmpty()) "，保留 GM XMP (${s.gmXmp.size} B)" else "") +
+                    (if (s.gmIcc != null && s.gmIcc.isNotEmpty()) "，保留 GM ICC (${s.gmIcc.size} B)" else "")
+                gmPending = GainMapPending(gmJxl, gw, gh, gmSpp, s.isoPayload, s.gmXmp, s.gmIcc, gmLine)
+                hdrSummary = gmLine
+            } else {
+                // GM JPEG variant not JT-compatible: keep Base JT and encode GM via legacy pixel JPEG XL fallback.
+                val fb = try {
+                    encodeGmPixelFallback(s, gmBytes, reporter, notes, isoDesc)
+                } catch (_: Throwable) { null }
+                gmPending = fb
+                hdrSummary = fb?.note ?: "Gain Map JPEG 无损转码与像素回退均不可用，主预览已按 JPEG 无损重压缩保存"
+            }
+        } else {
+            hdrSummary = if (gmBytes != null) "主预览已转 JPEG XL（JPEG 无损重压缩）；Gain Map 按开关未嵌入" else "主预览已转无损 JPEG XL（JPEG 无损重压缩），源图无 Gain Map"
+            notes.add(PipelineNote("预览为 JPEG 无损重压缩容器 JPEG XL（非原 JPEG strip 直存），与 KEEP_ORIGINAL 模式不同：需 JPEG XL 解码或还原为 JPEG 后查看", false))
+        }
+
+        return JtPreviewOutcome(ifd0Image, filtered.toTypedArray(), gmPending, pLine, hdrSummary, thumbPath, notes)
+    }
+
+    /** Pixel-space JPEG XL fallback for Gain Map JPEGs that cannot be JPEG-transcoded (e.g. unusual SOF variants). */
+    private fun encodeGmPixelFallback(
+        s: UltraHdrJpeg.UltraHdrSplit,
+        gmBytes: ByteArray,
+        reporter: ProgressReporter,
+        notes: MutableList<PipelineNote>,
+        isoDesc: String,
+    ): GainMapPending? {
+        reporter.onProgress("压缩 HDR 增益图", 42, 0f, "保留高动态范围")
+        val srgbSpace = android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB)
+        val opts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inPreferredColorSpace = srgbSpace
+            inScaled = false
+        }
+        val gmDecoded = BitmapFactory.decodeByteArray(gmBytes, 0, gmBytes.size, opts) ?: return null
+        val gmBmp = if (gmDecoded.config != Bitmap.Config.ARGB_8888) {
+            val c = gmDecoded.copy(Bitmap.Config.ARGB_8888, false)
+            gmDecoded.recycle()
+            c
+        } else gmDecoded
+        val isoSummary = UltraHdrJpeg.parseIsoSummary(s.isoPayload)
+        val gmSpp = when {
+            isoSummary != null -> if (isoSummary.isMultiChannel) 3 else 1
+            else -> 3
+        }
+        val gmJxl: ByteArray
+        val bw = gmBmp.width
+        val bh = gmBmp.height
+        try {
+            gmJxl = RawJxlExt.encodeBitmapJxl(gmBmp, gmSpp, 1, 1, 0, -1, 1, false)
+        } finally {
+            gmBmp.recycle()
+        }
+        val wFinal = s.gainMapWidth.takeIf { it > 0 } ?: bw
+        val hFinal = s.gainMapHeight.takeIf { it > 0 } ?: bh
+        val gmLine = "HDR Gain Map（GM JPEG 非标准 Huffman 变体，已回退像素无损 JPEG XL）: ${wFinal}×${hFinal} " +
+            "${fmtBytes(gmBytes.size.toLong())} → ${fmtBytes(gmJxl.size.toLong())}，$isoDesc"
+        notes.add(PipelineNote("Gain Map JPEG 非 JPEG Lossless Transcoding 支持的标准 8-bit Huffman 变体，该 Gain Map 已回退为像素级无损 JPEG XL 编码", true))
+        return GainMapPending(gmJxl, wFinal, hFinal, gmSpp, s.isoPayload, s.gmXmp, s.gmIcc, gmLine)
+    }
+
+    private fun copyUriToFile(context: Context, uri: Uri, dst: File): Long {
+        val cr = context.contentResolver
+        var total = 0L
+        try {
+            cr.openInputStream(uri)?.use { ins ->
+                FileOutputStream(dst).use { out ->
+                    val buf = ByteArray(512 * 1024)
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        total += n
+                    }
+                    out.fd.sync()
+                }
+            } ?: throw java.io.IOException("无法打开内容 URI（返回空流）: $uri")
+        } catch (e: SecurityException) {
+            throw RawJxlException(-4, "文件读取权限已失效，请重新选择该文件后再试。")
+        }
+        if (total <= 0L) throw java.io.IOException("源文件为空或无法读取: $uri")
+        return total
+    }
+
+    private fun decodeSampled(bytes: ByteArray, sample: Int): Bitmap? {
+        return try {
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample; inPreferredConfig = Bitmap.Config.ARGB_8888 }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        } catch (_: Throwable) { null }
+    }
+
+    private fun savePreviewThumb(bmp: Bitmap, context: Context, id: String): String? {
+        return try {
+            // Downscale to max 1920 px for crisp yet lightweight in-app result preview
+            val maxDim = maxOf(bmp.width, bmp.height)
+            val scaled = if (maxDim > 1920) {
+                val scale = 1920.0 / maxDim
+                val sw = (bmp.width * scale).toInt().coerceAtLeast(1)
+                val sh = (bmp.height * scale).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(bmp, sw, sh, true)
+            } else bmp
+            val f = File(context.filesDir, "thumbs/res_$id.jpg")
+            f.parentFile?.mkdirs()
+            FileOutputStream(f).use { scaled.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+            if (scaled !== bmp) scaled.recycle()
+            f.absolutePath
+        } catch (_: Throwable) { null }
+    }
+
+    fun sha256Hex(bytes: ByteArray): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        return md.digest(bytes).joinToString("") { "%02x".format(it) }
+    }
+
+    fun fmtBytes(b: Long): String {
+        return when {
+            b >= 1024L * 1024 * 1024 -> String.format(Locale.US, "%.2f GB", b / (1024.0 * 1024 * 1024))
+            b >= 1024L * 1024 -> String.format(Locale.US, "%.2f MB", b / (1024.0 * 1024))
+            b >= 1024L -> String.format(Locale.US, "%.1f KB", b / 1024.0)
+            else -> "$b B"
+        }
+    }
+}

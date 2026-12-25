@@ -1,0 +1,42 @@
+rawjxl-android-core
+===================
+
+This product includes DNG technology under license by Adobe.
+
+Compliance note (DNG specification / Adobe DNG SDK license):
+  - Implementations using DNG technology under license by Adobe must display or
+    include the notice above ("This product includes DNG technology under license
+    by Adobe."). Keep it in the app's about page or third-party notices screen.
+  - Adobe DNG Converter / dng_validate binaries are Adobe products and are NOT
+    redistributed in this package. You can obtain Adobe DNG Converter and Adobe
+    DNG SDK 1.7.1 from Adobe's official websites.
+
+Components and provenance
+-------------------------
+1. Self-developed JPEG XL lossless math encoder (`src/vendor/jxl_max_enc.cpp`)
+   - Source: user's own `jxl_max_enc.mm` v6 (fixed build, SHA-256 prefix 939ed5ed35a72ef6),
+     ported from Objective-C++ / Apple GCD to portable C++17 + zlib.
+   - Port script: `scripts/patch_jxl_max_portable.py` (replaces Apple `dispatch_apply`
+     blocks with `rawjxl_detail::parallel_for`; Metal path disabled on Android).
+   - `src/vendor/rawjxl_parallel.h`: thread-pool / parallel_for abstraction written
+     for this project (Apache-2.0).
+
+2. OPPO RAW Max deterministic inverse / recovery core (Apache-2.0)
+   - `src/rawjxl_oppo.cpp`, `src/oppo_tables.inc`: C++ port of the inverse/restore
+     algorithms and parameter tables from `rawmax_inverse.py` in
+     https://github.com/21Z121Z1/OPPO-RAW-MAX-Patch (Apache-2.0, same author/account).
+   - Formats: RMAXBAY1 / RMAXBAY2 recovery payloads stored in DNGPrivateData (tag 50740).
+
+3. Wrapper, C ABI, JNI bridge, Kotlin binding, CMake, tests, documentation
+   - `include/rawjxl/rawjxl.h`, `src/rawjxl_dng.cpp`, `src/rawjxl_ljpeg.cpp`,
+     `src/rawjxl_hash.cpp`, `jni/rawjxl_jni.cpp`, `kotlin/io/rawjxl/RawJxl.kt`,
+     `CMakeLists.txt`: written for this project and licensed under Apache-2.0
+     (see LICENSE).
+
+4. Third-party runtime dependencies
+   - System zlib (`libz.so`, provided by Android NDK / Android OS) — zlib license.
+   - JPEG Lossless Transcoding module (`src/rawjxl_jt.cpp`): statically links
+     prebuilt libjxl 0.11.2 archives (BSD-3-Clause; with Brotli MIT, Highway
+     Apache-2.0, skcms BSD-3-Clause). See
+     `prebuilt/android/arm64-v8a/jxljt/LICENSE.libjxl` and
+     `app/src/main/assets/third_party_licenses.txt`.

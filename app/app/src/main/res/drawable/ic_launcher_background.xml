@@ -1,0 +1,35 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Pure ColorOS 17 studio blue diagonal gradient -->
+    <path android:pathData="M0,0 H108 V108 H0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="14"
+                android:startY="10"
+                android:endX="94"
+                android:endY="98">
+                <item android:offset="0.0" android:color="#FF1E96FF" />
+                <item android:offset="0.52" android:color="#FF0078FF" />
+                <item android:offset="1.0" android:color="#FF005AE6" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Subtle top optical ambient highlight matching ColorOS 17 icon depth -->
+    <path android:pathData="M0,0 H108 V108 H0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="54"
+                android:centerY="22"
+                android:gradientRadius="60">
+                <item android:offset="0.0" android:color="#26FFFFFF" />
+                <item android:offset="1.0" android:color="#00FFFFFF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

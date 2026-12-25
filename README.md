@@ -138,6 +138,16 @@ python3 rawmax_inverse.py --restore ./out/photo_inverse.dng -o ./restored/
 
 ---
 
+## 5. Android 应用：集团影像能力（`app/`）
+
+仓库 `app/` 目录是同项目的 Android 客户端（Kotlin/Compose + C++ JNI），将 RAW / DNG 转为无损 **JPEG XL** DNG 1.7.1，支持可逆去噪与 HDR Gain Map 预览。应用名为「集团影像能力」，包名 `com.imaging.capability`，沿用本仓库 Apache-2.0 许可。
+
+- 源码、构建方式、依赖与已知限制见 [`app/README.md`](app/README.md)。
+- 预编译 libjxl 静态库随源码提供（已 strip 调试信息）；JNI/核心代码位于 `app/app/src/main/cpp/`。
+- 无网络权限，全部处理在设备本地完成；与 OPPO / 一加无关联。
+
+---
+
 ## 许可与致谢
 
 - 本项目采用 [Apache-2.0](LICENSE) 协议开源。

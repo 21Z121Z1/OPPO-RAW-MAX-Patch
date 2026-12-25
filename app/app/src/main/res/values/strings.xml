@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">集团影像能力</string>
+    <string name="notification_channel_name">RAW 无损处理进度</string>
+    <string name="notification_channel_desc">显示 RAW 照片的处理进度</string>
+    <string name="notification_channel_summary">集团影像能力后台任务状态</string>
+    <string name="empty_inputs">添加 RAW 照片</string>
+    <string name="empty_inputs_body">轻点右下角「＋」添加 DNG 照片</string>
+    <string name="empty_results">暂无转换结果</string>
+    <string name="empty_results_body">转换完成后可在此导出或分享</string>
+    <string name="start_conversion">开始转换（%1$d）</string>
+    <string name="pending_size">待转换 · %1$s</string>
+    <string name="running_count">正在处理 %1$d 项</string>
+    <string name="clear_records_title">清除任务记录？</string>
+    <string name="clear_records_body">将移除已结束的任务与结果记录，已生成的文件仍保留在应用目录中。</string>
+    <string name="selection_count">已选 %1$d 项</string>
+    <string name="selection_hint">轻点或横滑即可多选</string>
+    <string name="cancel_selection">取消选择</string>
+    <string name="choose_photo">选择照片</string>
+    <string name="select_access">照片访问权限</string>
+    <string name="select_access_note">允许访问所有照片后，可在应用内浏览和滑动多选。也可以随时通过系统相册或文件管理添加。</string>
+</resources>

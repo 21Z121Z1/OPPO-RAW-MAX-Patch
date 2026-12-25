@@ -1,0 +1,19 @@
+# Android / Gradle build outputs
+.gradle/
+.kotlin/
+build/
+app/build/
+.cxx/
+app/.cxx/
+.externalNativeBuild/
+captures/
+
+# Local configuration / signing material
+local.properties
+*.jks
+*.keystore
+
+# IDE / OS
+.idea/
+*.iml
+.DS_Store

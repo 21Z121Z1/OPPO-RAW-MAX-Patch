@@ -1,0 +1,19 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Precision dual-track sliders with hollow circular rings (no hardcoded opaque fill) -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.85"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M4.2,7.75 H6.8 M12.2,7.75 H19.8 M4.2,16.25 H11.8 M17.2,16.25 H19.8" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.85"
+        android:pathData="M9.5,5.05 A2.7,2.7 0 1,0 9.5,10.45 A2.7,2.7 0 1,0 9.5,5.05 Z M14.5,13.55 A2.7,2.7 0 1,0 14.5,18.95 A2.7,2.7 0 1,0 14.5,13.55 Z" />
+</vector>

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<set xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shareInterpolator="true"
+    android:interpolator="@anim/picker_morph_close_interp"
+    android:fillAfter="true">
+    <scale
+        android:duration="380"
+        android:fromXScale="1.0"
+        android:toXScale="0.13611"
+        android:fromYScale="1.0"
+        android:toYScale="0.06187"
+        android:pivotX="95.498%"
+        android:pivotY="95.760%" />
+    <alpha
+        android:startOffset="170"
+        android:duration="210"
+        android:fromAlpha="1.0"
+        android:toAlpha="0.0" />
+</set>
