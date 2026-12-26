@@ -1,5 +1,9 @@
 package com.imaging.capability.ui
 
+import com.imaging.capability.data.InputItem
+import com.imaging.capability.data.ProcessConfig
+import com.imaging.capability.data.RestoreMode
+import com.imaging.capability.data.TaskItem
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -25,9 +29,15 @@ class ResultCopyTest {
         assertEquals("保留原始 JPEG 预览", previewModeDisplayLabel("  "))
     }
 
-    @Test fun restoreSuffixDescribesRestorationNotForwardDenoise() {
-        assertEquals("", restoreResultSuffix(false))
-        assertEquals(" · 已还原原始噪点", restoreResultSuffix(true))
+    @Test fun resultDistinguishesRestoredPreviewFromRestoredPixels() {
+        val compressed = TaskItem("1", InputItem("photo", "photo.dng", 200), ProcessConfig(),
+            detailReport = "mode=1")
+        assertEquals("已去噪并压缩", compressed.resultLabel())
+        fun restored(mode: RestoreMode) = compressed.copy(
+            config = compressed.config.forRestore(mode), restoreDone = mode.noise)
+        assertEquals("已恢复相册预览", restored(RestoreMode.PREVIEW).resultLabel())
+        assertEquals("已还原原始噪点", restored(RestoreMode.ORIGINAL).resultLabel())
+        assertEquals("已还原预览和噪点", restored(RestoreMode.BOTH).resultLabel())
     }
 
     @Test fun processConfigDefaultsToKeepOriginalPreview() {

@@ -769,7 +769,7 @@ internal fun GalleryPickerOverlay(
                             rawOnly -> {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                     Text(
-                                        text = "暂无 RAW 图片",
+                                        text = "暂无 DNG 文件",
                                                             style = CouiType.headlineXs,
                                                             color = colors.labelPrimary,
                                     )
@@ -1449,7 +1449,7 @@ private fun buildPickerTopBar(
     }
 
     val (ta, taTv) = makeTab("全部") { onRawOnlyChange(false) }
-    val (tr, trTv) = makeTab("RAW") { onRawOnlyChange(true) }
+    val (tr, trTv) = makeTab("DNG") { onRawOnlyChange(true) }
     h.tabAll = ta
     h.tabRaw = tr
     h.allText = taTv
@@ -1820,7 +1820,7 @@ private fun MediaGridCell(
                     clip = true
                 }
                 .clearAndSetSemantics {
-                    contentDescription = (if (item.isRaw) "RAW 图片 " else "图片 ") + item.name
+                    contentDescription = (if (item.isRaw) "DNG 文件 " else "图片 ") + item.name
                     stateDescription = if (selected) "已选中" else "未选中"
                     role = Role.Checkbox
                     toggleableState = ToggleableState(selected)
@@ -1854,7 +1854,7 @@ private fun MediaGridCell(
                         .background(Color.Black.copy(alpha = 0.55f))
                         .padding(horizontal = 4.dp, vertical = 1.dp),
                 ) {
-                    Text(text = "RAW", style = CouiType.tag.copy(fontSize = 9.sp, lineHeight = 12.sp), color = Color.White)
+                    Text(text = "DNG", style = CouiType.tag.copy(fontSize = 9.sp, lineHeight = 12.sp), color = Color.White)
                 }
             }
             if (selected) {

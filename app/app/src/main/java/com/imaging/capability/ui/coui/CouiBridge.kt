@@ -1146,8 +1146,8 @@ object CouiBridge {
                 val cls = loadClass("com.coui.appcompat.bottomfloatingaccessorynavigationbar.COUIBottomFloatingAccessoryNavigationBar")
                 val v = cls.getConstructor(Context::class.java).newInstance(ctx) as View
                 val centerItems = listOf(
-                    Triple(R_ICON_CONVERT, "转换", 0),
-                    Triple(if (selectedIndex == 1) R_ICON_RESULT_SELECTED else R_ICON_RESULT, "结果", 1),
+                    Triple(R_ICON_CONVERT, "压缩", 0),
+                    Triple(if (selectedIndex == 1) R_ICON_RESULT_SELECTED else R_ICON_RESULT, "还原", 1),
                 )
                 val built = ArrayList<Any>()
                 for ((iconRes, title, id) in centerItems) {
@@ -1238,8 +1238,8 @@ object CouiBridge {
                 val v = createBottomFloatingNav(
                     dark = dark,
                     items = listOf(
-                        Triple(R_ICON_CONVERT, "转换", 0),
-                        Triple(if (selectedIndex == 1) R_ICON_RESULT_SELECTED else R_ICON_RESULT, "结果", 1),
+                        Triple(R_ICON_CONVERT, "压缩", 0),
+                        Triple(if (selectedIndex == 1) R_ICON_RESULT_SELECTED else R_ICON_RESULT, "还原", 1),
                     ),
                     selectedId = selectedIndex,
                     onSelected = { id -> dispatchTabSelected(id) },
@@ -2005,7 +2005,7 @@ object CouiBridge {
                     val ivs = ArrayList<android.widget.ImageView>()
                     collectImageViews(container, ivs)
                     if (i == 1) {
-                        // Swap "结果" between outline icon (unselected) and solid inverted-check
+                        // Swap "还原" between outline icon (unselected) and solid inverted-check
                         // icon (selected / hovered during press-drag).
                         val targetRes = if (selected) bridge.R_ICON_RESULT_SELECTED else bridge.R_ICON_RESULT
                         ivs.forEach { iv ->

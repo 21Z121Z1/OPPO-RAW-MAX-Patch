@@ -8,6 +8,7 @@ import android.os.ParcelFileDescriptor
 import com.imaging.capability.data.JobRepository
 import com.imaging.capability.data.PreviewMode
 import com.imaging.capability.data.TaskItem
+import com.imaging.capability.data.RestoreMode
 import io.rawjxl.RawJxl
 import io.rawjxl.RawJxlException
 import io.rawjxl.RawJxlExt
@@ -59,13 +60,21 @@ object DngPipeline {
         val inputSize = task.input.sizeBytes
 
         // Stage URI into local regular file for reliable positional pread() by core C++ library
-        reporter.onProgress("读取源文件", 1, 0f, "")
+        reporter.onProgress("读取 DNG 文件", 1, 0f, "")
         val stagingDir = File(context.filesDir, "staging").apply { mkdirs() }
         val stagingFile = File(stagingDir, "in_${task.id}.dng")
 
         var thumbOutPath: String? = task.input.thumbCachePath
         var previewSummary = ""
         var hdrSummary = ""
+        val mode = task.config.restoreMode
+        if (mode == RestoreMode.NONE) throw RawJxlException(-7, "请至少选择一项要还原的内容。")
+        val recoverNoise = mode?.noise ?: task.config.enableRestore
+        var ljpeg = mode?.noise == true
+        var archivedImage: RawJxl.ImageBlob? = null
+        var gmPending: GainMapPending? = null
+        val previewMode = if (mode != null) PreviewMode.KEEP_ORIGINAL else task.config.previewMode
+        var recoveredPreview = false
         var restoreDone = false
         var restoreSha: String? = null
         var outputBytes = 0L
@@ -106,30 +115,62 @@ object DngPipeline {
                 inputSampleFormat = info.sampleFormat
                 report.appendLine("源 RAW 信息: ${width}×${height}, Compression=${info.compression}, SampleFormat=${info.sampleFormat}, Photometric=${info.photometric}, BPS=$bpsTag, tile=${info.tileWidth}×${info.tileLength}, rawInIFD0=${info.rawIsIfd0}, hasPrivateData=${info.hasPrivateData}")
 
-                if (info.compression == 52546 && !task.config.enableRestore) {
-                    throw RawJxlException(-7, "该文件已是 JPEG XL 编码的 DNG，无需重复压缩。如需还原原始噪点，请开启设置中的「还原原始噪点」。")
+                // A previous noise-only restore can leave JPEG XL previews on LJPEG RAW.
+                if (mode == RestoreMode.PREVIEW && info.compression == 7) ljpeg = true
+                else if (mode != null && info.compression != 52546) {
+                    throw RawJxlException(-7, "请选择压缩后的 DNG 文件。相机原片可在「压缩」中处理。")
+                }
+                if (info.compression == 52546 && mode == null && !recoverNoise) {
+                    throw RawJxlException(-7, "这个 DNG 文件已用 JPEG XL 压缩。请切换到「还原」恢复预览或噪点。")
                 }
 
                 // Read metadata & private payload while fd open
                 tagBundle = RawJxl.collectTagsFd(fd)
                 if (info.hasPrivateData) {
-                    payloadForRestore = try { RawJxl.readPrivateFd(fd) } catch (_: RawJxlException) { null }
+                    payloadForRestore = try { RawJxl.readPrivateFd(fd) } catch (e: RawJxlException) {
+                        if (mode != null) throw e
+                        null
+                    }
                 }
 
                 // Handle restore prerequisites before heavy Bayer decode
-                if (task.config.enableRestore && payloadForRestore == null) {
+                if (recoverNoise && payloadForRestore == null) {
+                    if (mode?.noise == true) {
+                        throw RawJxlException(-5, "这个 DNG 文件未保留还原数据，无法还原原始噪点。")
+                    }
                     if (task.config.skipIfMissingPayload) {
                         notes.add(PipelineNote("未找到 DNGPrivateData (tag 50740) 恢复载荷，按设置跳过还原原始噪点，继续正常转换", true))
                     } else {
-                        throw RawJxlException(-5, "该文件缺少还原原始噪点所需的恢复数据（相机直出 RAW 无需开启此项）。已中止写入以保护数据；请在设置中关闭「还原原始噪点」，或开启「缺少还原数据时跳过」后重试。")
+                        throw RawJxlException(-5, "这个 DNG 文件未保留还原数据。请关闭「还原原始噪点」后重试。")
                     }
                 }
 
                 // Extract previews (pure byte arrays; no large pixel decode yet)
-                val previews = try { RawJxl.extractPreviewsFd(fd) } catch (_: Throwable) { emptyArray<RawJxl.OwnedPreview>() }
+                val previews = if (mode != null) RawJxl.extractPreviewsFd(fd) else
+                    try { RawJxl.extractPreviewsFd(fd) } catch (_: Exception) { emptyArray<RawJxl.OwnedPreview>() }
                 selectedIfd0Jpeg = previews.firstOrNull { it.sourceKind == 0 && it.compression == 7 }
                     ?: previews.filter { it.compression == 7 }.maxByOrNull { it.width.toLong() * it.height.toLong() }
 
+                val archived = previews.firstOrNull { it.sourceKind == 0 && it.compression == 52546 }
+                if (mode?.preview == true && archived != null) {
+                    reporter.onProgress("恢复相册预览", 5, 0f, "JPEG")
+                    selectedIfd0Jpeg = restorePreview(archived, previews)
+                    recoveredPreview = true
+                } else if (mode?.preview == true && selectedIfd0Jpeg == null) {
+                    throw RawJxlException(-7, "预览已移除，无法找回。可关闭「恢复 JPEG 预览」，单独还原原始噪点。")
+                } else if (mode == RestoreMode.PREVIEW) {
+                    throw RawJxlException(-7, "这张照片已包含 JPEG 预览，无需重复还原。")
+                } else if (mode == RestoreMode.ORIGINAL && archived != null) {
+                    // Keep both compressed codestreams byte-for-byte. Never make noise recovery
+                    // depend on whether the preview has JPEG reconstruction data.
+                    val off = TiffSubIfdInjector.readFirstIfdOffset(stagingFile)
+                    val tags = TiffSubIfdInjector.readIfdScalarLongs(stagingFile, off, setOf(258, 262, 277))
+                    archivedImage = RawJxl.ImageBlob(archived.width, archived.height,
+                        tags[258]?.firstOrNull()?.toInt() ?: 8, 52546,
+                        tags[277]?.firstOrNull()?.toInt() ?: 3, tags[262]?.firstOrNull()?.toInt() ?: 2, 1, archived.bytes)
+                    gmPending = preservedGainMap(stagingFile, previews.filter { it !== archived })
+                    selectedIfd0Jpeg = null
+                }
                 if (selectedIfd0Jpeg != null) {
                     try {
                         val s = UltraHdrJpeg.splitStrip(selectedIfd0Jpeg!!.bytes)
@@ -140,7 +181,7 @@ object DngPipeline {
                     }
                 }
 
-                reporter.onProgress("解析 RAW 图像", 8, 5f, "")
+                reporter.onProgress("读取 RAW 数据", 8, 5f, "")
                 ensureNotCancelled(isCancelled)
                 val rawImg = RawJxl.readRawAnyFd(fd)
                 workingPixels = rawImg.pixels
@@ -153,7 +194,7 @@ object DngPipeline {
             }
 
             // Step 2: Optional OPPO reverse denoise (--restore direction; supports both uint16 and FP16 JPEG XL DNGs)
-            if (task.config.enableRestore && payloadForRestore != null) {
+            if (recoverNoise && payloadForRestore != null) {
                 ensureNotCancelled(isCancelled)
                 reporter.onProgress("还原原始噪点", 24, 10f, "校验数据完整性")
                 val restoreStart = System.currentTimeMillis()
@@ -169,11 +210,13 @@ object DngPipeline {
                 val srcKind = if (inputSampleFormat == 3) "FP16 无损 JPEG XL" else "16 位整数"
                 report.appendLine("还原原始噪点 ($srcKind → 原始 uint16 Bayer): 成功 (${String.format(Locale.US, "%.2f", dt)} s)；orig_sha SHA-256 校验通过: $restoreSha")
                 check(rr.originalBayer.size == width * height) { "restore output pixel count mismatch" }
-                if (!task.config.keepPrivateData) {
+                if (ljpeg) {
+                    notes.add(PipelineNote("已还原相机原始像素并使用 LJPEG 无损压缩。", false))
+                } else if (!task.config.keepPrivateData) {
                     notes.add(PipelineNote("已还原为原始 Bayer，且已按你的设置移除 DNGPrivateData 恢复载荷", false))
                 }
-            } else if (!task.config.enableRestore) {
-                reporter.onProgress("准备图像优化", 26, 0f, "")
+            } else if (!recoverNoise && mode == null) {
+                reporter.onProgress("检查 RAW 数据", 26, 0f, "")
             }
 
             ensureNotCancelled(isCancelled)
@@ -184,15 +227,23 @@ object DngPipeline {
             // not integer Bayer samples. Repack those bits without inventing a recovery payload.
             val preserveFp16 = inputSampleFormat == 3 && !restoreDone
             var outputIsFp16 = preserveFp16
+            val copySamples = mode != null && !restoreDone
             if (preserveFp16) {
                 // The FP16 writer always declares normalized samples (WhiteLevel = 1).
                 val whiteLevel = tagFirstInt(findTagRawThenIfd0(tagBundle, 50717)) ?: 1
                 if (whiteLevel != 1) {
                     throw RawJxlException(-7, "无法无损保留该浮点 RAW 的白电平，已停止写入。")
                 }
-                report.appendLine("跳过还原原始噪点，保留 FP16 像素，未重复去噪或生成恢复载荷。")
+            }
+            if (copySamples || preserveFp16) {
+                // Preview restoration must not denoise a second time or detach the payload.
+                effectivePrivate = payloadForRestore
+                if (mode == null) report.appendLine("跳过还原原始噪点，保留 FP16 像素。")
+                report.appendLine("保留原有 RAW 采样及其还原数据，未执行二次去噪。")
             } else if (restoreDone) {
-                if (task.config.keepPrivateData) {
+                if (ljpeg) {
+                    effectivePrivate = null
+                } else if (task.config.keepPrivateData) {
                     ensureNotCancelled(isCancelled)
                     val idStart = System.currentTimeMillis()
                     val idDen = RawJxl.oppoDenoise(
@@ -208,7 +259,7 @@ object DngPipeline {
                 }
             } else if (photometricRaw == 32803 || findTag(rawTagsList(tagBundle), 33422) != null) {
                 ensureNotCancelled(isCancelled)
-                reporter.onProgress("可逆去噪处理", 27, 5f, "跨机型反演 · FP16 暗部精度")
+                reporter.onProgress("去除额外噪点", 27, 5f, "")
                 val denOpts = buildDenoiseOptionsFromTags(tagBundle)
                 val denStart = System.currentTimeMillis()
                 var denInfo: RawJxl.DenoiseInfo? = null
@@ -289,10 +340,9 @@ object DngPipeline {
             var ifd0Image: RawJxl.ImageBlob? = null
             var ifd0ExtraTags: Array<RawJxl.Tag> = baseIfd0Tags
             var previewExtraTags: Array<RawJxl.Tag> = emptyArray()
-            var gmPending: GainMapPending? = null
             val s = split
 
-            when (task.config.previewMode) {
+            when (previewMode) {
                 PreviewMode.JXL_LOSSLESS -> {
                     val jtOutcome = if (selectedIfd0Jpeg != null && s != null && s.isDisplayablePrimary) {
                         tryJpegTranscodePreview(
@@ -441,15 +491,25 @@ object DngPipeline {
                 }
 
                 PreviewMode.KEEP_ORIGINAL -> {
-                    if (selectedIfd0Jpeg != null) {
+                    if (archivedImage != null) {
+                        ifd0Image = archivedImage
+                        previewSummary = "保留 JPEG XL 预览"
+                        hdrSummary = if (gmPending != null) "保留 JPEG XL 预览及 HDR 增益图" else previewSummary
+                        report.appendLine(hdrSummary)
+                    } else if (selectedIfd0Jpeg != null) {
                         // Keep 100% original single-strip bytes (includes Ultra HDR Gain Map JPEG appended after primary EOI!)
                         val pv = selectedIfd0Jpeg!!
                         val origIfd0Off = TiffSubIfdInjector.readFirstIfdOffset(stagingFile)
                         val scalars = TiffSubIfdInjector.readIfdScalarLongs(stagingFile, origIfd0Off, setOf(262, 277, 258, 530))
-                        val photo = scalars[262]?.firstOrNull()?.toInt() ?: 6
+                        val restoredSof = if (recoveredPreview) jpegSofInfo(pv.bytes) else null
+                        val photo = when (restoredSof?.channels) {
+                            1 -> 1
+                            3 -> 6
+                            else -> scalars[262]?.firstOrNull()?.toInt() ?: 6
+                        }
                         val spp = scalars[277]?.firstOrNull()?.toInt()?.coerceIn(1, 4) ?: 3
                         val bps = scalars[258]?.firstOrNull()?.toInt() ?: 8
-                        val pvSub = scalars[530]
+                        val pvSub = restoredSof?.subsampling?.toList() ?: scalars[530]
                         previewExtraTags = if (pvSub != null && pvSub.size >= 2) {
                             val bb = java.nio.ByteBuffer.allocate(4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
                             bb.putShort(pvSub[0].toShort()); bb.putShort(pvSub[1].toShort())
@@ -461,8 +521,10 @@ object DngPipeline {
                             samplesPerPixel = spp, photometric = photo, newSubFileType = 1, data = pv.bytes,
                         )
                         ifd0ExtraTags = baseIfd0Tags
-                        previewSummary = "IFD0 原内嵌 JPEG strip 原样保留 (${fmtBytes(pv.bytes.size.toLong())})，Photometric=$photo, SPP=$spp"
-                        hdrSummary = if (s?.gainMapJpeg != null) {
+                        previewSummary = if (recoveredPreview) "已从 JPEG XL 还原相册 JPEG 预览" else "IFD0 原内嵌 JPEG strip 原样保留 (${fmtBytes(pv.bytes.size.toLong())})，Photometric=$photo, SPP=$spp"
+                        hdrSummary = if (recoveredPreview) {
+                            if (s?.gainMapJpeg != null) "已还原 JPEG 预览及 HDR 增益图" else "已还原 JPEG 预览"
+                        } else if (s?.gainMapJpeg != null) {
                             "HDR 容器 100% 字节不变：主 JPEG + Gain Map JPEG + MPF + XMP(Container:Directory/hdrgm) + ISO 21496-1 APP2 + ICC 完整保留在 IFD0 strip 内"
                         } else {
                             "原内嵌 JPEG 保持不变"
@@ -507,10 +569,10 @@ object DngPipeline {
             // UI "Effort 2 · 更小" -> internal effort=4 (max effort, WP + 450 leaves, smallest self-developed ratio).
             val rawJxlEffort = if (task.config.effort <= 1) 2 else 4
             val effortLabel = if (task.config.effort <= 1) "快速档位" else "优先减小体积"
-            reporter.onProgress("无损压缩 RAW", 54, 0f, effortLabel)
+            reporter.onProgress(if (ljpeg) "保存原始像素" else "无损压缩 RAW", 54, 0f, if (ljpeg) "DNG" else effortLabel)
 
             val baseName = task.input.displayName.substringBeforeLast('.', task.input.displayName).ifBlank { "RAW" }
-            val outputTag = if (preserveFp16) task.config.previewMode.fileTag else task.config.modeTag()
+            val outputTag = mode?.fileTag ?: if (preserveFp16) previewMode.fileTag else task.config.modeTag()
             val desiredOutputName = "${baseName}_${outputTag}.dng"
             val tempOutFile = File(context.cacheDir, "out_${task.id}.dng")
             if (tempOutFile.exists()) tempOutFile.delete()
@@ -518,7 +580,7 @@ object DngPipeline {
 
             val writeStart = System.currentTimeMillis()
             val rawInIfd0 = ifd0Image == null
-            val rif = if (task.config.useRifCif2) 2 else 1
+            val rif = if (!ljpeg && task.config.useRifCif2) 2 else 1
             val cif = rif
 
             val opts = RawJxl.WriteOptions(
@@ -555,7 +617,13 @@ object DngPipeline {
             previewExtraTags = emptyArray()
 
             outFileToCleanup = outFile
-            if (outputIsFp16) {
+            if (ljpeg) {
+                ParcelFileDescriptor.open(outFile, ParcelFileDescriptor.MODE_CREATE or
+                    ParcelFileDescriptor.MODE_TRUNCATE or ParcelFileDescriptor.MODE_READ_WRITE).use {
+                    check((restoreDone || mode == RestoreMode.PREVIEW) && !outputIsFp16)
+                    RawJxl.writeLjpegFd(opts, workingPixels, width, it.fd)
+                }
+            } else if (outputIsFp16) {
                 RawJxl.writeDngFp16Path(opts, workingPixels, width, outFile.absolutePath)
             } else {
                 RawJxl.writeDngPath(opts, workingPixels, width, outFile.absolutePath)
@@ -564,7 +632,9 @@ object DngPipeline {
             System.gc()
 
             val writeSec = (System.currentTimeMillis() - writeStart) / 1000.0
-            if (outputIsFp16) {
+            if (ljpeg) {
+                report.appendLine("Bayer 已写为 256×256 无损 JPEG-92 分块，耗时 ${String.format(Locale.US, "%.2f", writeSec)} s")
+            } else if (outputIsFp16) {
                 report.appendLine("核心 FP16 无损 JPEG XL DNG 封装完成: ${fmtBytes(outFile.length())}，耗时 ${String.format(Locale.US, "%.2f", writeSec)} s；SampleFormat=3 (IEEE FP16), WhiteLevel=1, v7-fast FP16 内部 effort=$rawJxlEffort, groupShift=2, RIF=$rif, CIF=$cif, JXLDistance=0, NewRawImageDigest 已写入")
             } else {
                 report.appendLine("核心 JPEG XL DNG 封装完成: ${fmtBytes(outFile.length())}，耗时 ${String.format(Locale.US, "%.2f", writeSec)} s；v7-fast 内部 effort=$rawJxlEffort, groupShift=2, RIF=$rif, CIF=$cif, JXLDistance=0, NewRawImageDigest 已写入")
@@ -599,16 +669,23 @@ object DngPipeline {
                 check(outInfo.sampleFormat == (if (outputIsFp16) 3 else 1)) {
                     "输出 RAW 的采样格式与像素类型不一致，已停止写入。"
                 }
-                check(outInfo.compression == 52546) { "输出 RAW Compression 应为 52546 (JPEG XL)，实际 ${outInfo.compression}" }
-                check(outInfo.hasNewRawDigest) { "输出缺少 NewRawImageDigest" }
-                report.appendLine("输出 DNG inspectFd: ${outInfo.width}×${outInfo.height}, Compression=${outInfo.compression} (JPEG XL), rawInIFD0=${outInfo.rawIsIfd0}, hasNewRawDigest=${outInfo.hasNewRawDigest}, DNGPrivateData=${outInfo.hasPrivateData}")
+                check(outInfo.width == width && outInfo.height == height)
+                check(outInfo.compression == (if (ljpeg) 7 else 52546)) { "RAW 压缩格式校验失败" }
+                if (!ljpeg) check(outInfo.hasNewRawDigest) { "输出缺少 NewRawImageDigest" }
+                if (mode != null) {
+                    check(outInfo.hasPrivateData == (effectivePrivate != null)) { "还原数据校验失败" }
+                    report.appendLine("输出格式 " + (if (outputIsFp16) "FP16" else "uint16") +
+                        if (ljpeg) " LJPEG 无损 DNG" else " 无损 JPEG XL")
+                }
+                report.appendLine("输出 DNG inspectFd: ${outInfo.width}×${outInfo.height}, Compression=${outInfo.compression}, rawInIFD0=${outInfo.rawIsIfd0}, hasNewRawDigest=${outInfo.hasNewRawDigest}, DNGPrivateData=${outInfo.hasPrivateData}")
+                ensureNotCancelled(isCancelled)
             }
 
             outputBytes = outFile.length()
 
             // Publish verified DNG into shared DCIM/Camera via MediaStore so it appears in system Gallery
             // and is accounted as user photos rather than app-private data.
-            reporter.onProgress("保存至相册", 95, 50f, "DCIM/Camera")
+            reporter.onProgress("保存 DNG 文件", 95, 50f, "DCIM/Camera")
             val published = try {
                 OutputStorage.publishDngToDcimCamera(context, outFile, desiredOutputName)
             } catch (e: Exception) {
@@ -641,7 +718,7 @@ object DngPipeline {
 
             val totalSec = (System.currentTimeMillis() - t0) / 1000.0
             val savedPct = if (inFileSize > 0) (1.0 - outputBytes.toDouble() / inFileSize.toDouble()) * 100.0 else 0.0
-            val summaryLine = "完成: ${fmtBytes(inFileSize.toLong())} → ${fmtBytes(outputBytes.toLong())} (${String.format(Locale.US, "%+.1f", -savedPct)}% 体积变化，节省 ${String.format(Locale.US, "%.1f", savedPct)}%)，总耗时 ${String.format(Locale.US, "%.1f", totalSec)} s"
+            val summaryLine = "完成: ${fmtBytes(inFileSize.toLong())} → ${fmtBytes(outputBytes.toLong())} (${String.format(Locale.US, "%+.1f", -savedPct)}% 体积变化)，总耗时 ${String.format(Locale.US, "%.1f", totalSec)} s"
             report.appendLine(summaryLine)
             for (n in notes) report.appendLine((if (n.isWarning) "⚠ " else "• ") + n.text)
 
@@ -658,7 +735,12 @@ object DngPipeline {
                 originalBytes = inFileSize,
                 restoreDone = restoreDone,
                 restoreSha256 = restoreSha,
-                previewModeUsed = task.config.previewMode.label,
+                previewModeUsed = when {
+                    ifd0Image == null -> "无内嵌预览"
+                    archivedImage != null -> "已保留 JPEG XL 预览"
+                    recoveredPreview -> "已恢复 JPEG 预览"
+                    else -> previewMode.label
+                },
                 hdrSummary = hdrSummary,
                 detailReport = report.toString(),
                 thumbCachePath = thumbOutPath,
@@ -670,6 +752,56 @@ object DngPipeline {
             }
             try { stagingFile.delete() } catch (_: Exception) { }
         }
+    }
+
+    private fun preservedGainMap(file: File, extras: List<RawJxl.OwnedPreview>): GainMapPending? {
+        if (extras.isEmpty()) return null
+        val blob = extras.singleOrNull()?.takeIf { it.sourceKind == 1 && it.compression == 52546 }
+            ?: throw RawJxlException(-7, "无法原样保留这组预览，原文件未改动。")
+        val injector = TiffSubIfdInjector
+        val off = injector.readSubIfdOffsets(file).singleOrNull { offset ->
+            val values = injector.readIfdScalarLongs(file, offset, setOf(262, 254))
+            values[262]?.firstOrNull() == 52553L && values[254]?.firstOrNull() == 33L
+        } ?: throw RawJxlException(-7, "未找到匹配的 HDR 增益图。")
+        val tags = injector.readEntriesOfIfd(file, off)
+        val spp = injector.readIfdScalarLongs(file, off, setOf(277))[277]?.firstOrNull()?.toInt() ?: 1
+        return GainMapPending(blob.bytes, blob.width, blob.height, spp, tags[52557]?.second,
+            tags[700]?.second, tags[34675]?.second, "保留原有 JPEG XL 增益图")
+    }
+
+    /** Inverse of tryJpegTranscodePreview. Never silently drop an archived gain map. */
+    private fun restorePreview(
+        base: RawJxl.OwnedPreview,
+        previews: Array<RawJxl.OwnedPreview>,
+    ): RawJxl.OwnedPreview {
+        val jpeg = RawJxlJt.restoreJpegFromJxl(base.bytes, 4)
+            ?: throw RawJxlException(-7, "这张预览没有保留原 JPEG 的重建数据，无法无损还原。")
+        val scan = UltraHdrJpeg.parseJpeg(jpeg)
+        if (!scan.complete || !scan.isDisplayableJpeg ||
+            scan.sofWidth != base.width || scan.sofHeight != base.height) {
+            throw RawJxlException(-7, "还原的 JPEG 预览校验失败。")
+        }
+        val extras = previews.filter { it !== base }
+        val gmStart = UltraHdrJpeg.declaredGainMapOffset(jpeg, scan)
+        val strip = if (extras.isEmpty()) {
+            if (gmStart != null) throw RawJxlException(-7, "归档时未保留 HDR 增益图，无法完整还原预览。")
+            jpeg
+        } else {
+            val gm = extras.singleOrNull { it.sourceKind == 1 && it.compression == 52546 }
+            if (gm == null || extras.size != 1) throw RawJxlException(-7, "不支持此多预览布局，原文件已保留。")
+            val gain = RawJxlJt.restoreJpegFromJxl(gm.bytes, 2)
+                ?: throw RawJxlException(-7, "HDR 增益图缺少 JPEG 重建数据，无法无损还原。")
+            val offset = gmStart ?: jpeg.size
+            if (offset !in jpeg.size..(jpeg.size + 65536)) throw RawJxlException(-7, "HDR 预览偏移无效。")
+            val joined = jpeg.copyOf(offset + gain.size)
+            gain.copyInto(joined, offset)
+            val restored = UltraHdrJpeg.splitStrip(joined)
+            if (restored.gainMapJpeg?.contentEquals(gain) != true) {
+                throw RawJxlException(-7, "HDR 增益图校验失败，已停止写入。")
+            }
+            joined
+        }
+        return RawJxl.OwnedPreview(base.width, base.height, 7, 0, true, strip)
     }
 
     private fun ensureNotCancelled(isCancelled: () -> Boolean) {
@@ -787,7 +919,7 @@ object DngPipeline {
 
     // ---------------- JPEG Lossless Transcoding (JPEG Recompression) helpers ----------------
 
-    private class JpegSofInfo(val width: Int, val height: Int, val channels: Int, val precision: Int, val sofMarker: Int)
+    private class JpegSofInfo(val width: Int, val height: Int, val channels: Int, val precision: Int, val sofMarker: Int, val subsampling: LongArray?)
 
     private data class JtPreviewOutcome(
         val ifd0Image: RawJxl.ImageBlob,
@@ -821,7 +953,13 @@ object DngPipeline {
                 val h = ((jpeg[pos + 3].toInt() and 0xFF) shl 8) or (jpeg[pos + 4].toInt() and 0xFF)
                 val w = ((jpeg[pos + 5].toInt() and 0xFF) shl 8) or (jpeg[pos + 6].toInt() and 0xFF)
                 val ch = jpeg[pos + 7].toInt() and 0xFF
-                if (w > 0 && h > 0) return JpegSofInfo(w, h, ch, precision, marker)
+                val sampling = if (ch == 3 && segLen >= 17) {
+                    val y = jpeg[pos + 9].toInt() and 255
+                    val uv = jpeg[pos + 12].toInt() and 255
+                    longArrayOf(((y shr 4) / (uv shr 4).coerceAtLeast(1)).toLong(),
+                        ((y and 15) / (uv and 15).coerceAtLeast(1)).toLong())
+                } else null
+                if (w > 0 && h > 0) return JpegSofInfo(w, h, ch, precision, marker, sampling)
                 return null
             }
             pos += segLen
@@ -904,7 +1042,7 @@ object DngPipeline {
         val gmJtOk = gmBytes != null && gmSof != null && gmSof.precision == 8 &&
             (gmSof.channels == 1 || gmSof.channels == 3) && RawJxlJt.isJpegTranscodable(gmBytes)
 
-        reporter.onProgress("无损转码预览图", 30, 0f, if (gmJtOk) "含 HDR 增益图" else "")
+        reporter.onProgress("压缩预览图", 30, 0f, if (gmJtOk) "含 HDR 增益图" else "")
         val tJt = System.currentTimeMillis()
         val pair = RawJxlJt.encodeJpegPairTranscode(pBytes, if (gmJtOk) gmBytes else null, 3) ?: return null
         val jtSec = (System.currentTimeMillis() - tJt) / 1000.0

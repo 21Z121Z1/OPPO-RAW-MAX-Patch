@@ -242,6 +242,10 @@ RAWJXL_API int32_t rawjxl_dng_write_fd(const rawjxl_dng_write_options* opt,
 RAWJXL_API int32_t rawjxl_dng_write_fp16_fd(const rawjxl_dng_write_options* opt,
                                             const uint16_t* fp16_bits, size_t stride_pixels, int out_fd);
 
+/* Lossless JPEG-92 in 256 x 256 Bayer tiles. Accepts restored integer samples only. */
+RAWJXL_API int32_t rawjxl_dng_write_ljpeg_fd(const rawjxl_dng_write_options* opt,
+                                            const uint16_t* pixels, size_t stride_pixels, int out_fd);
+
 /* Memory-buffer variant (allocates output with malloc; free with rawjxl_free). */
 RAWJXL_API int32_t rawjxl_dng_write_buffer(const rawjxl_dng_write_options* opt,
                                            const uint16_t* pixels, size_t stride_pixels,

@@ -25,6 +25,7 @@
 #include "rawjxl_hash.h"
 #include "rawjxl_jxl_fp16.h"
 #include "rawjxl_ljpeg.h"
+#include "rawjxl_ljpeg_encode.h"
 #include "rawjxl_parallel.h"
 
 extern "C" {
@@ -681,11 +682,21 @@ bool prepare_preview_ifd_entries(PlannedIfd* ifd, const rawjxl_image_blob& b, bo
 int32_t dng_write_impl(const rawjxl_dng_write_options* opt,
                        const uint16_t* pixels, size_t stride_pixels,
                        rawjxl_sink sink,
-                       bool is_fp16 = false) {
+                       bool is_fp16 = false, bool ljpeg = false) {
     clear_err();
     NormalizedWriteOpts w;
     int32_t rc = NormalizedWriteOpts::from_c(opt, &w);
     if (rc != RAWJXL_OK) return rc;
+    if (ljpeg) {
+        if (is_fp16 || w.photometric != PHOTO_CFA || uint64_t(w.width) * w.height > (1ull << 26)) {
+            set_err("LJPEG output requires integer Bayer data");
+            return RAWJXL_ERR_INVALID_ARG;
+        }
+        w.tile_width = w.tile_length = 256;
+        w.rif = w.cif = 1;
+        w.bps_tag = 16;
+        w.digest_policy = RAWJXL_DIGEST_OMIT;
+    }
     if (!sink.write_at) {
         set_err("sink.write_at is NULL");
         return RAWJXL_ERR_INVALID_ARG;
@@ -753,6 +764,7 @@ int32_t dng_write_impl(const rawjxl_dng_write_options* opt,
         }
         ifds[0].add(TAG_DNG_VERSION, RAWJXL_TT_BYTE, std::vector<uint8_t>{1, 7, 1, 0}, 4);
         std::vector<uint8_t> bver = (is_fp16 || w.rif != 1 || w.cif != 1) ? std::vector<uint8_t>{1, 7, 1, 0} : std::vector<uint8_t>{1, 7, 0, 0};
+        if (ljpeg && (!ifd0_img || ifd0_img->compression != COMP_JXL)) bver = {1, 4, 0, 0};
         ifds[0].add(TAG_DNG_BACKWARD_VERSION, RAWJXL_TT_BYTE, bver, 4);
 
         ifds.push_back(PlannedIfd{});
@@ -762,6 +774,7 @@ int32_t dng_write_impl(const rawjxl_dng_write_options* opt,
         // RAW is IFD0. Optional ifd0_image is placed into a preview SubIFD per header documentation.
         ifds[0].add(TAG_DNG_VERSION, RAWJXL_TT_BYTE, std::vector<uint8_t>{1, 7, 1, 0}, 4);
         std::vector<uint8_t> bver = (is_fp16 || w.rif != 1 || w.cif != 1) ? std::vector<uint8_t>{1, 7, 1, 0} : std::vector<uint8_t>{1, 7, 0, 0};
+        if (ljpeg && (!ifd0_img || ifd0_img->compression != COMP_JXL)) bver = {1, 4, 0, 0};
         ifds[0].add(TAG_DNG_BACKWARD_VERSION, RAWJXL_TT_BYTE, bver, 4);
         raw_ifd_index = 0;
     }
@@ -791,7 +804,7 @@ int32_t dng_write_impl(const rawjxl_dng_write_options* opt,
         tmp.add_u32(TAG_IMAGE_WIDTH, w.width);
         tmp.add_u32(TAG_IMAGE_LENGTH, w.height);
         tmp.add_u16(TAG_BITS_PER_SAMPLE, w.bps_tag);
-        tmp.add_u16(TAG_COMPRESSION, static_cast<uint16_t>(COMP_JXL));
+        tmp.add_u16(TAG_COMPRESSION, ljpeg ? 7 : COMP_JXL);
         tmp.add_u16(TAG_PHOTOMETRIC, w.photometric);
         tmp.add_u16(TAG_SAMPLES_PER_PIXEL, 1);
         tmp.add_u16(TAG_PLANAR_CONFIG, 1);
@@ -813,8 +826,8 @@ int32_t dng_write_impl(const rawjxl_dng_write_options* opt,
         if (w.cif != 1) tmp.add_u16(TAG_COL_INTERLEAVE, static_cast<uint16_t>(w.cif));
 
         // JXLDistance=0.0 (FLOAT 11) explicitly marks lossless JXL to Adobe (default is -1.0f when absent).
-        tmp.add(TAG_JXL_DISTANCE, RAWJXL_TT_FLOAT, bytes_u32(0), 1);
-        if (w.include_jxl_meta_tags) {
+        if (!ljpeg) tmp.add(TAG_JXL_DISTANCE, RAWJXL_TT_FLOAT, bytes_u32(0), 1);
+        if (!ljpeg && w.include_jxl_meta_tags) {
             uint32_t eff = (w.effort <= 0) ? 1 : (w.effort == 1 ? 3 : (w.effort == 2 ? 5 : (w.effort == 3 ? 7 : 9)));
             tmp.add_u32(TAG_JXL_EFFORT, eff);
         }
@@ -866,6 +879,11 @@ int32_t dng_write_impl(const rawjxl_dng_write_options* opt,
 
     // IFD0 extra tags and private data & digest
     ifds[0].merge_tags(ifd0_extra);
+    if (ljpeg) {
+        // The restored Bayer no longer has the compressed image's cache identity.
+        ifds[0].erase(TAG_RAW_DATA_UNIQUE_ID);
+        ifds[raw_ifd_index].erase(317);  // Predictor
+    }
 
     if (is_fp16) {
         // Ensure FP16 RAW tags are never overwritten by ifd0_extra when raw_in_ifd0 == true.
@@ -1029,6 +1047,15 @@ int32_t dng_write_impl(const rawjxl_dng_write_options* opt,
             mapper.build_tile(src_pixels, w.width, w.height, src_stride,
                               sy0, sx0, w.tile_width, w.tile_length, w.edge_mode, &tbuf);
 
+            if (ljpeg) {
+                try {
+                    rawjxl_ljpeg::encode(tbuf.data(), w.tile_width, w.tile_length, tile_jxl[k]);
+                } catch (...) {
+                    tile_err[k] = RAWJXL_ERR_NOMEM;
+                }
+                return;
+            }
+
             uint8_t* jxl_bytes = nullptr;
             size_t jxl_size = 0;
             int erc = is_fp16
@@ -1058,7 +1085,7 @@ int32_t dng_write_impl(const rawjxl_dng_write_options* opt,
         for (uint32_t k = 0; k < nw; ++k) {
             const uint32_t idx = base + k;
             if (tile_err[k] != 0 || tile_jxl[k].empty()) {
-                set_err("jxl_max_encode_u16_gray_ex failed for tile " + std::to_string(idx));
+                set_err((ljpeg ? "LJPEG encode failed for tile " : "JPEG XL encode failed for tile ") + std::to_string(idx));
                 return RAWJXL_ERR_ENCODE;
             }
             const uint8_t* jxl_bytes = tile_jxl[k].data();
@@ -1077,9 +1104,11 @@ int32_t dng_write_impl(const rawjxl_dng_write_options* opt,
                 set_err("sink write failed for tile data");
                 return RAWJXL_ERR_IO;
             }
-            uint8_t tile_md5[16];
-            rawjxl_detail::md5_one(jxl_bytes, jxl_size, tile_md5);
-            rawjxl_detail::md5_update(&outer_md5, tile_md5, 16);
+            if (w.digest_policy == RAWJXL_DIGEST_JXL_TILE_MD5) {
+                uint8_t tile_md5[16];
+                rawjxl_detail::md5_one(jxl_bytes, jxl_size, tile_md5);
+                rawjxl_detail::md5_update(&outer_md5, tile_md5, 16);
+            }
             tile_cursor = next_aligned + jxl_size;
         }
     }
@@ -1232,6 +1261,20 @@ int32_t rawjxl_dng_write_fd(const rawjxl_dng_write_options* opt,
         return RAWJXL_ERR_IO;
     }
     clear_err();
+    return RAWJXL_OK;
+}
+
+int32_t rawjxl_dng_write_ljpeg_fd(const rawjxl_dng_write_options* opt,
+                                  const uint16_t* pixels, size_t stride_pixels, int out_fd) {
+    if (out_fd < 0) return RAWJXL_ERR_INVALID_ARG;
+    FdSinkCtx ctx{out_fd, 0};
+    rawjxl_sink sink{&ctx, fd_sink_track_cb};
+    int32_t rc = dng_write_impl(opt, pixels, stride_pixels, sink, false, true);
+    if (rc != RAWJXL_OK) return rc;
+    if (::ftruncate(out_fd, static_cast<off_t>(ctx.max_end)) != 0) {
+        set_err("ftruncate failed on LJPEG output");
+        return RAWJXL_ERR_IO;
+    }
     return RAWJXL_OK;
 }
 

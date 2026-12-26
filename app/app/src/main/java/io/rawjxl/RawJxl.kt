@@ -217,6 +217,9 @@ class RawJxl private constructor() {
          */
         @JvmStatic external fun writeDngFd(opts: WriteOptions, pixels: ShortArray, stridePixels: Int, outFd: Int)
 
+        /** Write verified integer Bayer samples in camera-style lossless JPEG-92 tiles. */
+        @JvmStatic external fun writeLjpegFd(opts: WriteOptions, pixels: ShortArray, stridePixels: Int, outFd: Int)
+
         /** Write JXL DNG 1.7.1 to a filesystem path, opening and closing the file internally. */
         @JvmStatic external fun writeDngPath(opts: WriteOptions, pixels: ShortArray, stridePixels: Int, path: String)
 

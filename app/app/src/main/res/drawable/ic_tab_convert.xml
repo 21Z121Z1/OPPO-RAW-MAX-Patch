@@ -1,24 +1,8 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="24dp"
-    android:height="24dp"
-    android:viewportWidth="24"
-    android:viewportHeight="24">
-    <!-- Exact 180-deg symmetric dual-arc conversion loop (R=7.5 around 12,12) + optical HDR spark -->
-    <path
-        android:fillColor="@android:color/transparent"
-        android:strokeColor="#FF000000"
-        android:strokeWidth="1.85"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:pathData="M5.05,9.19 A7.5,7.5 0 0,1 19.05,9.43 M16.35,9.00 L19.05,9.43 L19.15,6.55" />
-    <path
-        android:fillColor="@android:color/transparent"
-        android:strokeColor="#FF000000"
-        android:strokeWidth="1.85"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:pathData="M18.95,14.81 A7.5,7.5 0 0,1 4.95,14.57 M7.65,15.00 L4.95,14.57 L4.85,17.45" />
-    <path
-        android:fillColor="#FF000000"
-        android:pathData="M12,8.75 Q12.38,11.62 15.25,12 Q12.38,12.38 12,15.25 Q11.62,12.38 8.75,12 Q11.62,11.62 12,8.75 Z" />
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="@android:color/transparent"
+        android:strokeColor="#FF000000" android:strokeWidth="1.85"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M4,4 L9,9 M4,9 L9,9 L9,4 M20,4 L15,9 M15,4 L15,9 L20,9 M4,20 L9,15 M4,15 L9,15 L9,20 M20,20 L15,15 M15,20 L15,15 L20,15" />
 </vector>

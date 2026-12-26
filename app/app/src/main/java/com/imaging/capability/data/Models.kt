@@ -26,6 +26,19 @@ enum class PreviewMode(val label: String, val shortLabel: String, val fileTag: S
     }
 }
 
+/** A null mode preserves the existing conversion and legacy restore contract for queued jobs. */
+enum class RestoreMode(val preview: Boolean, val noise: Boolean, val fileTag: String) {
+    NONE(false, false, ""),
+    PREVIEW(true, false, "preview"),
+    ORIGINAL(false, true, "original"),
+    BOTH(true, true, "restored");
+
+    companion object {
+        fun fromName(name: String?) = entries.firstOrNull { it.name == name }
+        fun of(preview: Boolean, noise: Boolean) = entries.first { it.preview == preview && it.noise == noise }
+    }
+}
+
 data class ProcessConfig(
     val enableRestore: Boolean = false,
     val previewMode: PreviewMode = PreviewMode.KEEP_ORIGINAL,
@@ -35,7 +48,16 @@ data class ProcessConfig(
     val useRifCif2: Boolean = true,
     val enableLiveActivity: Boolean = true,
     val skipIfMissingPayload: Boolean = false,
+    val restoreMode: RestoreMode? = null,
 ) {
+    fun forRestore(mode: RestoreMode) = copy(
+        restoreMode = mode,
+        enableRestore = mode.noise,
+        skipIfMissingPayload = false,
+        previewMode = PreviewMode.KEEP_ORIGINAL,
+        keepPrivateData = !mode.noise,
+    )
+
     fun modeTag(): String {
         val r = if (enableRestore) "restored_" else ""
         return r + previewMode.fileTag

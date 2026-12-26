@@ -128,7 +128,9 @@ class JobRepository(private val context: Context) {
 
     private fun probeInputAsync(input: InputItem) {
         metadataWorkers.execute {
-            if (_inputs.value.none { it.uriString == input.uriString }) return@execute
+            // An immediate start moves the photo out of inputs before this worker runs.
+            if (_inputs.value.none { it.uriString == input.uriString } &&
+                _tasks.value.none { it.input.uriString == input.uriString && it.thumbCachePath == null }) return@execute
             try {
                 val uri = Uri.parse(input.uriString)
                 val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return@execute
@@ -141,16 +143,21 @@ class JobRepository(private val context: Context) {
                     hasPriv = info.hasPrivateData
                     val ifd0Tags = try { RawJxl.collectTagsFd(rawFd).ifd0 } catch (_: Throwable) { null }
                     val previews = try { RawJxl.extractPreviewsFd(rawFd) } catch (_: Throwable) { emptyArray<RawJxl.OwnedPreview>() }
-                    val pv = previews.firstOrNull { it.sourceKind == 0 && it.compression == 7 } ?: previews.firstOrNull()
-                    if (pv != null && pv.bytes.isNotEmpty()) {
-                        val orient = com.imaging.capability.engine.DngPipeline.resolvePreviewOrientation(ifd0Tags, pv.bytes)
-                        val maxDec = minOf(pv.bytes.size, 16 * 1024 * 1024)
+                    val pv = previews.firstOrNull { it.sourceKind == 0 } ?: previews.firstOrNull()
+                    val jpeg = when (pv?.compression) {
+                        7 -> pv.bytes
+                        52546 -> io.rawjxl.RawJxlJt.restoreJpegFromJxl(pv.bytes, 2)
+                        else -> null
+                    }
+                    if (jpeg != null && jpeg.isNotEmpty()) {
+                        val orient = com.imaging.capability.engine.DngPipeline.resolvePreviewOrientation(ifd0Tags, jpeg)
+                        val maxDec = jpeg.size
                         val opts = BitmapFactory.Options().apply {
                             inJustDecodeBounds = false
                             inSampleSize = 8
                             inPreferredConfig = Bitmap.Config.ARGB_8888
                         }
-                        val bmp = try { BitmapFactory.decodeByteArray(pv.bytes, 0, maxDec, opts) } catch (_: Throwable) { null }
+                        val bmp = try { BitmapFactory.decodeByteArray(jpeg, 0, maxDec, opts) } catch (_: Throwable) { null }
                         if (bmp != null) {
                             val upright = com.imaging.capability.engine.DngPipeline.applyExifOrientation(bmp, orient)
                             val tf = File(thumbDirectory(), "in_v2_" + input.uriString.hashCode().toString() + "_" + upright.width + ".jpg")
@@ -162,10 +169,10 @@ class JobRepository(private val context: Context) {
                             bmp.recycle()
                         }
                         hasHdr = try {
-                            val scan = com.imaging.capability.engine.UltraHdrJpeg.parseJpeg(pv.bytes)
-                            val xmp = com.imaging.capability.engine.UltraHdrJpeg.extractXmp(pv.bytes, scan)
+                            val scan = com.imaging.capability.engine.UltraHdrJpeg.parseJpeg(jpeg)
+                            val xmp = com.imaging.capability.engine.UltraHdrJpeg.extractXmp(jpeg, scan)
                             (xmp != null && String(xmp, Charsets.UTF_8).contains("hdrgm")) ||
-                                com.imaging.capability.engine.UltraHdrJpeg.findGainMapOffsetViaMpf(pv.bytes, scan) != null
+                                com.imaging.capability.engine.UltraHdrJpeg.findGainMapOffsetViaMpf(jpeg, scan) != null
                         } catch (_: Throwable) { false }
                     }
                 } finally {
@@ -184,6 +191,12 @@ class JobRepository(private val context: Context) {
                                 thumbCachePath = finalThumb ?: it.thumbCachePath,
                             )
                         } else it
+                    }
+                    if (finalThumb != null) {
+                        _tasks.value = _tasks.value.map { task ->
+                            if (task.input.uriString == input.uriString && task.input.addedAt == input.addedAt &&
+                                task.thumbCachePath == null) task.copy(thumbCachePath = finalThumb) else task
+                        }
                     }
                     persistInputs()
                 }
@@ -207,7 +220,7 @@ class JobRepository(private val context: Context) {
 
     fun enqueueNewBatch(items: List<InputItem>, config: ProcessConfig): List<TaskItem> {
         val created = items.map {
-            TaskItem(id = UUID.randomUUID().toString(), input = it, config = config)
+            TaskItem(id = UUID.randomUUID().toString(), input = it, config = config, thumbCachePath = it.thumbCachePath)
         }
         synchronized(lock) {
             cancelRequested = false
@@ -300,6 +313,7 @@ class JobRepository(private val context: Context) {
                 val o = JSONObject(cfgStr)
                 val loaded = ProcessConfig(
                     enableRestore = o.optBoolean("restore", false),
+                    restoreMode = RestoreMode.fromName(o.optString("restoreMode")),
                     previewMode = migratePersistedPreviewMode(
                         o.optString("pm", PreviewMode.KEEP_ORIGINAL.name),
                         storedSchema,
@@ -346,7 +360,7 @@ class JobRepository(private val context: Context) {
                 // Tasks that were RUNNING when process died cannot be assumed alive; mark as FAILED (interrupted)
                 _tasks.value = list.map {
                     if (it.status == TaskItem.Status.RUNNING || it.status == TaskItem.Status.QUEUED) {
-                        it.copy(status = TaskItem.Status.FAILED, error = "上次转换意外中断，可重试", phase = "已中断")
+                        it.copy(status = TaskItem.Status.FAILED, error = "上次处理中断，请重试", phase = "已中断")
                     } else it
                 }
             }
@@ -355,6 +369,7 @@ class JobRepository(private val context: Context) {
 
     private fun configToJson(c: ProcessConfig) = JSONObject().apply {
         put("restore", c.enableRestore)
+        c.restoreMode?.let { put("restoreMode", it.name) }
         put("pm", c.previewMode.name)
         put("gmjxl", c.encodeGainMapToJxl)
         put("kpriv", c.keepPrivateData)
@@ -393,6 +408,7 @@ class JobRepository(private val context: Context) {
         val co = o.getJSONObject("cfg")
         val cfg = ProcessConfig(
             enableRestore = co.optBoolean("restore", false),
+            restoreMode = RestoreMode.fromName(co.optString("restoreMode")),
             previewMode = PreviewMode.fromNameOrDefault(co.optString("pm", PreviewMode.KEEP_ORIGINAL.name)),
             encodeGainMapToJxl = co.optBoolean("gmjxl", true),
             keepPrivateData = co.optBoolean("kpriv", true),

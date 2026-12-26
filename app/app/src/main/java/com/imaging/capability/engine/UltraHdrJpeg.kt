@@ -233,7 +233,13 @@ object UltraHdrJpeg {
      * Locate GainMap JPEG offset via MPF APP2 (type 7 tag 0xB002, 16-byte MPEntry per image, offsets relative to MPF TIFF base).
      * Returns absolute offset in [strip] or null if MPF missing/inconsistent.
      */
-    fun findGainMapOffsetViaMpf(strip: ByteArray, scan: JpegScan): Int? {
+    fun findGainMapOffsetViaMpf(strip: ByteArray, scan: JpegScan): Int? =
+        declaredGainMapOffset(strip, scan)?.takeIf { pos ->
+            pos in 1..(strip.size - 2) && u8(strip, pos) == 0xFF && u8(strip, pos + 1) == 0xD8
+        }
+
+    // During JPEG reconstruction the secondary stream is still separate. Honor any MPF padding.
+    internal fun declaredGainMapOffset(strip: ByteArray, scan: JpegScan): Int? {
         for (s in scan.segments) {
             if (s.marker != 0xE2) continue
             if (!startsWith(strip, s.payloadStart, s.payloadLen, MPF_HEADER_BYTES)) continue
@@ -274,12 +280,8 @@ object UltraHdrJpeg {
                         val size1 = r32(valOff + 4).toInt()
                         val offsetRel1 = r32(valOff + 8).toLong()
                         val offsetRel2 = r32(entry2 + 8).toLong()
-                        val gmAbs = (tiffBase.toLong() + offsetRel2).toInt()
-                        if (offsetRel1 >= 0 && gmAbs > 0 && gmAbs + 2 <= strip.size &&
-                            u8(strip, gmAbs) == 0xFF && u8(strip, gmAbs + 1) == 0xD8
-                        ) {
-                            return gmAbs
-                        }
+                        val gmAbs = tiffBase.toLong() + offsetRel2
+                        if (offsetRel1 >= 0 && gmAbs in 1..Int.MAX_VALUE.toLong()) return gmAbs.toInt()
                         return null
                     }
                 }

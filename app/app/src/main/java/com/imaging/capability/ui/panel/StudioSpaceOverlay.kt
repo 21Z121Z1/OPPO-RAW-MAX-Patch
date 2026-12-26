@@ -236,7 +236,6 @@ class StudioSpaceOverlay(
     private var clipRadius = 0f
     private var bodyScrollView: ScrollView? = null
     private var lastConfig: ProcessConfig? = null
-    private var showRestoreOptions: ((Boolean) -> Unit)? = null
     private var showPreviewOptions: ((PreviewMode) -> Unit)? = null
     private var fullLibraryAccess = false
     private var lastLivePromoted = false
@@ -953,10 +952,10 @@ class StudioSpaceOverlay(
         // Let the COUI switch keep its native press and thumb animation. Replacing the scroll
         // hierarchy on every toggle destroys the switch midway through that animation.
         val access = if (wantedMode == MODE_SETTINGS) SeamlessMotionPrefs.hasFullPhotoPermission(context) else fullLibraryAccess
-        if (access != fullLibraryAccess || lastLivePromoted != livePromoted ||
+        if ((wantedMode != MODE_SETTINGS && lastConfig?.previewMode != config.previewMode) ||
+            access != fullLibraryAccess || lastLivePromoted != livePromoted ||
             lastLiveNotif != liveNotif || lastDemoRunning != demoRunning) needsBody = true
         fullLibraryAccess = access
-        if (lastConfig?.enableRestore != config.enableRestore) showRestoreOptions?.invoke(config.enableRestore)
         if (lastConfig?.previewMode != config.previewMode) showPreviewOptions?.invoke(config.previewMode)
         lastConfig = config
         lastLivePromoted = livePromoted
@@ -1045,7 +1044,6 @@ class StudioSpaceOverlay(
         if (!isOpenForBack()) return
         needsBody = false
         val oldY = if (mode == MODE_SETTINGS) bodyScrollView?.scrollY ?: 0 else 0
-        showRestoreOptions = null
         showPreviewOptions = null
         val body = buildBodyView(mode, panelWidth())
         headerHeight = maxOf(dp(56f), (resources.displayMetrics.scaledDensity * 22).roundToInt() + dp(24f))
@@ -1359,7 +1357,7 @@ class StudioSpaceOverlay(
             compression,
             "二维交错编码",
             cfg.useRifCif2,
-            subtitle = "提升高分辨率 RAW 压缩率，耗时略增",
+            subtitle = "压缩高分辨率 RAW 数据时更省空间，耗时稍长",
         ) { v ->
             onConfigTransform { it.copy(useRifCif2 = v) }
         }
@@ -1369,13 +1367,14 @@ class StudioSpaceOverlay(
             cfg.previewMode.ordinal) { idx -> onConfigTransform { it.copy(previewMode = PreviewMode.entries[idx]) } }
         fun previewNoteText(pm: PreviewMode): String = TypeScale.formatMixedText(
             when (pm) {
-                PreviewMode.JXL_LOSSLESS -> "若相册无法显示 JPEG XL 预览，请改用「保留原始 JPEG」。"
-                PreviewMode.KEEP_ORIGINAL -> "原样保留内嵌的 JPEG 预览与 Ultra HDR 信息。"
-                PreviewMode.REMOVE -> "移除预览时，其中的 HDR 增益图也会一并移除。"
+                PreviewMode.JXL_LOSSLESS -> "压缩归档更省空间。相册无法显示时，请在「还原」中恢复 JPEG 预览。"
+                PreviewMode.KEEP_ORIGINAL -> "日常使用时保留 JPEG 预览和原有的 Ultra HDR 信息。"
+                PreviewMode.REMOVE -> "预览和 HDR 增益图会一并移除，之后无法恢复。"
             },
         )
         val previewNoteTv = addNoteRow(preview, previewNoteText(cfg.previewMode))
-        val hdrGainSwitch = addSwitchRow(preview, "用 JPEG XL 压缩 HDR 增益图", cfg.encodeGainMapToJxl) { v ->
+        val hdrGainSwitch = addSwitchRow(preview, "保留 HDR 增益图", cfg.encodeGainMapToJxl,
+            subtitle = "与预览一起压缩。关闭后会移除增益图") { v ->
             onConfigTransform { it.copy(encodeGainMapToJxl = v) }
         }
         showPreviewOptions = { pm ->
@@ -1387,18 +1386,7 @@ class StudioSpaceOverlay(
 
         val restore = addGroup(col, "OPPO RAW Max")
         addSwitchRow(restore, "保留还原数据", cfg.keepPrivateData,
-            subtitle = "可逆去噪时保留数据，日后可还原原始噪点") { v -> onConfigTransform { it.copy(keepPrivateData = v) } }
-        addSwitchRow(restore, "还原原始噪点", cfg.enableRestore,
-            subtitle = "用于已去噪 DNG（含整数与 FP16 JPEG XL），压缩前先恢复相机原始噪点") { v -> onConfigTransform { it.copy(enableRestore = v) } }
-        // The failure text in DngPipeline quotes these exact labels; the switch skips restoration, not compression.
-        val skip = addSwitchRow(restore, "缺少还原数据时跳过", cfg.skipIfMissingPayload,
-            subtitle = "开启后跳过还原并继续压缩；关闭时缺少数据将转换失败") { v -> onConfigTransform { it.copy(skipIfMissingPayload = v) } }
-        addNoteRow(restore, "相机直出 RAW 默认自动识别噪声场并拟合跨机型 RGB 参数执行可逆去噪（默认 FP16 无损输出），无需开启「还原原始噪点」。")
-        showRestoreOptions = { enabled ->
-            val show = if (enabled) VISIBLE else GONE
-            skip.visibility = show
-        }
-        showRestoreOptions?.invoke(cfg.enableRestore)
+            subtitle = "保留后才能撤销去噪，恢复拍摄时的原始像素") { v -> onConfigTransform { it.copy(keepPrivateData = v) } }
 
         val library = addGroup(col, "相册")
         addValueRow(library, resources.getString(R.string.select_access),
@@ -1411,7 +1399,7 @@ class StudioSpaceOverlay(
 
         val progress = addGroup(col, "进度通知")
         addSwitchRow(progress, "实时活动", cfg.enableLiveActivity,
-            subtitle = "状态栏与流体云显示进度") { v -> onConfigTransform { it.copy(enableLiveActivity = v) } }
+            subtitle = "在状态栏和流体云中显示处理进度") { v -> onConfigTransform { it.copy(enableLiveActivity = v) } }
         if (!lastLiveNotif) {
             addValueRow(progress, "通知权限", "去授权", primaryValue = true, chevron = false) { onRequestNotifPermission() }
         }

@@ -414,7 +414,7 @@ class MainActivity : ComponentActivity() {
                 val reqPromoted = enableLa
                 val n = LiveActivityHelper.buildProgressNotification(
                     this@MainActivity,
-                    "转换进度演示",
+                    "DNG 处理进度演示",
                     "流体云实时进度预览",
                     "$pct%",
                     pct,

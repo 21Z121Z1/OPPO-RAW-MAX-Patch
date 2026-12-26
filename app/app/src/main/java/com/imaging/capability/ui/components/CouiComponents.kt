@@ -540,7 +540,7 @@ fun CouiChipTabs(
             Box(
                 modifier = (if (expand) Modifier.weight(1f) else Modifier)
                     .heightIn(min = 48.dp).clip(RoundedCornerShape(24.dp))
-                    .background(if (idx == selectedIndex) colors.primary else colors.chipGroupBg)
+                    .background(if (idx == selectedIndex) colors.primary else if (colors.isDark) colors.card else colors.chipGroupBg)
                     .clickable(role = Role.Tab, indication = null, interactionSource = remember { MutableInteractionSource() }) { onSelectedChange(idx) }
                     .semantics {
                         role = Role.Tab
@@ -707,7 +707,7 @@ fun CouiBottomFloatingNav(
     }
 
     // Fallback for non-ColorOS devices
-    val tabs = listOf("转换" to 0, "结果" to 1)
+    val tabs = listOf("压缩" to 0, "还原" to 1)
     Box(
         modifier = modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 18.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center,
@@ -814,7 +814,7 @@ fun GalleryGroupHeader(
 ) {
     val colors = LocalCouiColors.current
     Row(
-        modifier = modifier.fillMaxWidth().padding(start = 18.dp, end = 4.dp, top = if (trailing == null) 24.dp else 6.dp, bottom = if (trailing == null) 10.dp else 2.dp),
+        modifier = modifier.fillMaxWidth().padding(start = 18.dp, end = 4.dp, top = if (trailing == null) 24.dp else 10.dp, bottom = if (trailing == null) 10.dp else 0.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -976,7 +976,7 @@ fun GallerySwitchRow(
             .fillMaxWidth()
             .heightIn(min = 52.dp)
             .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange)
-            .padding(horizontal = 18.dp, vertical = 8.dp),
+            .padding(horizontal = 18.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -985,17 +985,15 @@ fun GallerySwitchRow(
                 title,
                 style = CouiType.headlineXs,
                 color = if (enabled) colors.labelPrimary else colors.labelTertiary,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
             if (!subtitle.isNullOrBlank()) {
-                Spacer(Modifier.height(3.dp))
+                Spacer(Modifier.height(4.dp))
                 Text(
-                    subtitle,
-                    style = CouiType.bodyXs,
+                    TypeScale.formatMixedText(subtitle),
+                    style = CouiType.prose,
                     color = colors.labelSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -1102,7 +1100,7 @@ fun GalleryIconCircle(
  * Pins a single-line [Text]'s **visual glyph ink bottom** to a fixed pixel row inside a fixed-height
  * [slotHeight] slot, independent of script and font fallback metrics.
  *
- * Latin capitals ("JPEG XL") sit on the alphabetic baseline while CJK glyphs ("结果") hang slightly
+ * Latin capitals ("JPEG XL") sit on the alphabetic baseline while CJK glyphs ("还原") hang slightly
  * below it, and CJK fallback font metrics produce a taller line box. Pinning `FirstBaseline` alone
  * still let the visible bottom edge jump between tabs, and letting the slot grow with the line box
  * shifted everything below it. Measuring tight glyph bounds with a matching [TextPaint] puts both

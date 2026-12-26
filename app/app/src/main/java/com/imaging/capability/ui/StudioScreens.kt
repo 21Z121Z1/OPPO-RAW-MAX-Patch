@@ -127,10 +127,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -145,18 +142,16 @@ import com.imaging.capability.data.JobRepository
 import com.imaging.capability.data.PreviewMode
 import com.imaging.capability.data.sanitizeUserError
 import com.imaging.capability.data.TaskItem
+import com.imaging.capability.data.RestoreMode
 import com.imaging.capability.engine.DngPipeline
 import com.imaging.capability.service.LiveActivityHelper
 import com.imaging.capability.ui.components.BackdropBlurSnapshot
 import com.imaging.capability.ui.components.BackdropBlurView
 import com.imaging.capability.service.RawJxlProcessService
-import com.imaging.capability.ui.components.CouiChipTabs
 import com.imaging.capability.ui.components.CouiLinearProgress
 import com.imaging.capability.ui.components.CouiPrimaryButton
 import com.imaging.capability.ui.components.CouiSecondaryButton
 import com.imaging.capability.ui.components.CouiBottomFloatingNav
-import com.imaging.capability.ui.components.EmptyStateIllustration
-import com.imaging.capability.ui.components.EmptyStateKind
 import com.imaging.capability.ui.components.GalleryDivider
 import com.imaging.capability.ui.components.GalleryGroupCard
 import com.imaging.capability.ui.components.GalleryGroupHeader
@@ -173,7 +168,6 @@ import com.imaging.capability.ui.panel.GalleryBackBridge
 import com.imaging.capability.ui.panel.GalleryPickerOverlay
 import com.imaging.capability.ui.panel.SeamlessMotionPrefs
 import com.imaging.capability.ui.panel.StudioSpaceOverlay
-import com.imaging.capability.ui.theme.CouiFonts
 import com.imaging.capability.ui.theme.CouiType
 import com.imaging.capability.ui.theme.TypeScale
 import com.imaging.capability.ui.theme.LocalCouiBridge
@@ -221,10 +215,9 @@ fun StudioRoot(
     val context = LocalContext.current
     val colors = LocalCouiColors.current
     val bridge = LocalCouiBridge.current
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    val directionScope = rememberCoroutineScope()
+    var selectedTab by rememberSaveable { mutableIntStateOf(if (repo.config.value.enableRestore) 1 else 0) }
     val convertList = rememberLazyListState()
-    val resultList = rememberLazyListState()
-    var resultDetailId by rememberSaveable { mutableStateOf<String?>(null) }
     var showAbout by rememberSaveable { mutableStateOf(false) }
     var showGallery by rememberSaveable { mutableStateOf(false) }
     val galleryBackBridge = remember { GalleryBackBridge() }
@@ -395,8 +388,6 @@ fun StudioRoot(
             openSpace = StudioSpaceOverlay.MODE_NONE
             showAbout = false
             aboutSourceAlpha.floatValue = 1f
-            selectedTab = 0
-            resultDetailId = null
             convertList.scrollToItem(0)
         }
     }
@@ -598,8 +589,14 @@ fun StudioRoot(
                     }
                     .background(colors.backgroundWithCard),
             ) {
-            if (selectedTab == 0) {
-                ConvertTasksMergedScreen(
+                ProcessingScreen(
+                    restoring = selectedTab == 1,
+                    onImport = { actions.onPhotoPickerSeamless(sourceButton(false)) },
+                    onPickRestore = { mode ->
+                        selectedTab = 1
+                        repo.updateConfig { it.copy(enableRestore = true, restoreMode = mode) }
+                        directionScope.launch { convertList.animateScrollToItem(0) }
+                    },
                     repo = repo,
                     inputs = inputs,
                     config = config,
@@ -637,12 +634,6 @@ fun StudioRoot(
                         showAbout = true
                     },
                     listState = convertList,
-                    onOpenResults = { id ->
-                        resultDetailId = id
-                        if (overlayRef[0]?.isOpenOrAnimating() == true) overlayClosing = true
-                        openSpace = StudioSpaceOverlay.MODE_NONE
-                        selectedTab = 1
-                    },
                     onShowConfirmDialog = { originRect, title, message, positiveText, negativeText, destructive, onPositive ->
                         showFrostedDialog(
                             originRect = originRect,
@@ -661,16 +652,8 @@ fun StudioRoot(
                             )
                         }
                     },
-                )
-            } else {
-                ResultsScreen(
-                    tasks = tasks,
-                    actions = actions,
-                    listState = resultList,
-                    detailId = resultDetailId,
                     hiddenCardId = hiddenResultCardId.value,
                     detailOpenProgressProvider = { dialogOpenProgress.floatValue },
-                    setDetail = { resultDetailId = it },
                     onShowDetailDialog = { originRect, originProvider, dt, originTopFlat, originBottomFlat ->
                         showFrostedDialog(
                             originRect = originRect,
@@ -688,7 +671,6 @@ fun StudioRoot(
                             },
                             onDismissed = {
                                 hiddenResultCardId.value = null
-                                resultDetailId = null
                             },
                             sourcePreviewContent = {
                                 ResultFileRow(
@@ -696,6 +678,7 @@ fun StudioRoot(
                                     onOpenDetail = {},
                                     onExport = {},
                                     onShare = {},
+                                    onRestore = {},
                                 )
                             },
                         ) { dismiss ->
@@ -707,7 +690,6 @@ fun StudioRoot(
                         }
                     },
                 )
-            }
 
             // Gallery-style progressive backdrop blur on top & bottom screen edges.
             // Both strips stay mounted (cleanBlur = true) while their native RenderEffect is
@@ -716,11 +698,11 @@ fun StudioRoot(
             // - Bottom edge only activates while scrollable content extends behind the floating bar.
             // - Both detach while Settings, About, Photo Picker, or a frosted dialog is open so
             //   modal blur and edge blur never double-stack or allocate idle GPU scratch buffers.
-            val activeListState = if (selectedTab == 0) convertList else resultList
+            val activeListState = convertList
             val useCustomEdgeBlur = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU
             val topEdgeBlurH = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 12.dp
             val bottomEdgeBlurH = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 92.dp
-            val bottomHasContentBelow by remember(selectedTab, convertList, resultList) {
+            val bottomHasContentBelow by remember(convertList) {
                 derivedStateOf { activeListState.canScrollForward }
             }
             val edgeBlurAlpha by animateFloatAsState(
@@ -866,6 +848,8 @@ fun StudioRoot(
                 selectedIndex = selectedTab,
                 onSelect = { idx ->
                     selectedTab = idx
+                    repo.updateConfig { it.copy(enableRestore = idx == 1) }
+                    directionScope.launch { convertList.animateScrollToItem(0) }
                     if (openSpace != StudioSpaceOverlay.MODE_NONE) {
                         if (overlayRef[0]?.isOpenOrAnimating() == true) overlayClosing = true
                         openSpace = StudioSpaceOverlay.MODE_NONE
@@ -1424,65 +1408,8 @@ private fun AboutMorphOverlay(
 }
 
 // ---------------------------------------------------------------------------
-// Tab 0: Convert + Tasks merged page (Gallery visual language, zero settings clutter)
+// One scrolling surface for selections, live work and saved files.
 // ---------------------------------------------------------------------------
-
-@Composable
-private fun EmptyLibrary(
-    kind: EmptyStateKind,
-    title: String,
-    hint: String,
-    modifier: Modifier,
-) {
-    val colors = LocalCouiColors.current
-    val titleStyle = remember(CouiFonts.systemFontWeightSpec) {
-        CouiType.headlineS.copy(
-            fontSize = 18.sp,
-            lineHeight = 25.sp,
-            fontWeight = FontWeight.Medium,
-            fontFamily = CouiFonts.fontFamilyFor(FontWeight.Medium.weight),
-            platformStyle = PlatformTextStyle(includeFontPadding = false),
-            lineHeightStyle = LineHeightStyle(
-                alignment = LineHeightStyle.Alignment.Center,
-                trim = LineHeightStyle.Trim.None,
-            ),
-        )
-    }
-    val hintStyle = remember(CouiFonts.systemFontWeightSpec) {
-        CouiType.bodyM.copy(
-            fontSize = 14.sp,
-            lineHeight = 20.sp,
-            platformStyle = PlatformTextStyle(includeFontPadding = false),
-            lineHeightStyle = LineHeightStyle(
-                alignment = LineHeightStyle.Alignment.Center,
-                trim = LineHeightStyle.Trim.None,
-            ),
-        )
-    }
-    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-        EmptyStateIllustration(kind = kind)
-        Spacer(Modifier.height(14.dp))
-        Text(
-            text = title,
-            color = colors.labelPrimary,
-            style = titleStyle,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.visualBaselineSlot(title, titleStyle, 25.dp),
-        )
-        Spacer(Modifier.height(4.dp))
-        Text(
-            text = hint,
-            color = colors.labelSecondary,
-            style = hintStyle,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.visualBaselineSlot(hint, hintStyle, 20.dp),
-        )
-    }
-}
 
 @Composable
 private fun GroupItem(
@@ -1564,14 +1491,19 @@ private fun TextAction(label: String, onClick: () -> Unit) {
 }
 
 @Composable
-private fun ConvertTasksMergedScreen(
+private fun ProcessingScreen(
     repo: JobRepository,
     inputs: List<InputItem>,
     config: com.imaging.capability.data.ProcessConfig,
     tasks: List<TaskItem>,
     actions: ScreenActions,
     onOpenAbout: () -> Unit,
-    onOpenResults: (String) -> Unit,
+    restoring: Boolean,
+    onImport: () -> Unit,
+    onPickRestore: (RestoreMode) -> Unit,
+    hiddenCardId: String?,
+    detailOpenProgressProvider: () -> Float,
+    onShowDetailDialog: (Rect?, (() -> Rect?)?, TaskItem, Boolean, Boolean) -> Unit,
     onShowConfirmDialog: (
         originRect: Rect?,
         title: String,
@@ -1587,19 +1519,52 @@ private fun ConvertTasksMergedScreen(
 ) {
     val context = LocalContext.current
     val colors = LocalCouiColors.current
-    val bridge = LocalCouiBridge.current
     val scope = rememberCoroutineScope()
-    var filter by rememberSaveable { mutableIntStateOf(0) }
-    val activeCount = remember(tasks) { tasks.count { !it.isTerminal } }
-    val showFilter = tasks.size >= 5
-    val filtered = remember(tasks, filter, showFilter) {
-        when (if (showFilter) filter else 0) {
-            1 -> tasks.filter { !it.isTerminal }
-            2 -> tasks.filter { it.status == TaskItem.Status.DONE }
-            3 -> tasks.filter { it.status == TaskItem.Status.FAILED || it.status == TaskItem.Status.CANCELLED }
-            else -> tasks
+    val restoreMode = config.restoreMode ?: RestoreMode.PREVIEW
+    val batchConfig = if (restoring) config.forRestore(restoreMode)
+        else config.copy(restoreMode = null, enableRestore = false, skipIfMissingPayload = false)
+    val activeCount = tasks.count { !it.isTerminal }
+    val candidates = remember(tasks) { tasks.filter { it.status == TaskItem.Status.DONE } }
+    val missing by produceState<Set<String>>(emptySet(), candidates) {
+        value = withContext(Dispatchers.IO) {
+            candidates.filterNot {
+                com.imaging.capability.engine.OutputStorage.exists(context, it.outputPath, it.outputUri)
+            }.mapTo(mutableSetOf()) { it.id }
         }
     }
+    val doneTasks = remember(candidates, missing) { candidates.filterNot { it.id in missing } }
+    val inProgress = remember(tasks) { tasks.filter { !it.isTerminal } }
+    val unfinished = remember(tasks, missing) {
+        tasks.filter { it.isTerminal && (it.status != TaskItem.Status.DONE || it.id in missing) }
+    }
+    val cardBoundsById = remember { mutableMapOf<String, Rect>() }
+    val activeIdx = if (hiddenCardId != null) doneTasks.indexOfFirst { it.id == hiddenCardId } else -1
+    fun retry(task: TaskItem) {
+        scope.launch {
+            val item = withContext(Dispatchers.IO) {
+                runCatching { repo.buildInputFromUri(Uri.parse(task.input.uriString), task.input.displayName) }.getOrNull()
+            }
+            if (item == null) Toast.makeText(context, "无法读取原文件，请重新添加", Toast.LENGTH_SHORT).show()
+            else {
+                repo.enqueueNewBatch(listOf(item.copy(thumbCachePath = task.thumbCachePath ?: task.input.thumbCachePath)), task.config)
+                listState.animateScrollToItem(0)
+            }
+        }
+    }
+    fun clearHistory(rect: Rect?) {
+        onShowConfirmDialog(rect, context.getString(R.string.clear_records_title),
+            context.getString(R.string.clear_records_body), "清除", context.getString(android.R.string.cancel),
+            true, { repo.clearTerminalTasks() })
+    }
+    val sizeSummary = remember(doneTasks) {
+        val difference = doneTasks.sumOf { it.originalBytes - it.outputBytes }
+        when {
+            difference > 0 -> "共节省 ${DngPipeline.fmtBytes(difference)}"
+            difference < 0 -> "共增加 ${DngPipeline.fmtBytes(-difference)}"
+            else -> "总大小不变"
+        }
+    }
+
     val total = remember(inputs) { inputs.sumOf { it.sizeBytes } }
     val density = androidx.compose.ui.platform.LocalDensity.current.density
     val topBandPx = (WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 12.dp).value * density
@@ -1638,35 +1603,42 @@ private fun ConvertTasksMergedScreen(
                 onActionNativeViewReady = { idx, v -> if (idx == 0) onAboutNativeViewReady(v) },
             )
         }
-        if (inputs.isEmpty() && tasks.isEmpty()) {
-            item("empty") {
-                EmptyLibrary(
-                    kind = EmptyStateKind.RAW_INPUTS,
-                    title = stringResource(R.string.empty_inputs),
-                    hint = stringResource(R.string.empty_inputs_body),
-                    modifier = Modifier.fillMaxWidth().fillParentMaxHeight(.76f).padding(horizontal = 16.dp),
-                )
-            }
+        item("direction") {
+            DirectionSelector(
+                restoring = restoring,
+                config = config,
+                empty = inputs.isEmpty() && tasks.isEmpty(),
+                onImport = onImport,
+                onPreviewMode = { preview -> repo.updateConfig { it.copy(previewMode = preview) } },
+                onRestoreMode = { mode -> repo.updateConfig { it.copy(restoreMode = mode) } },
+            )
         }
         if (inputs.isNotEmpty()) {
             item("src_header") {
-                GalleryGroupHeader(title = stringResource(R.string.pending_size, DngPipeline.fmtBytes(total)),
+                val action = if (restoring) "待还原" else "待压缩"
+                GalleryGroupHeader(title = TypeScale.keepUnitNonBreaking("$action ${inputs.size} 张，共 ${DngPipeline.fmtBytes(total)}"),
                     trailing = { TextAction("清空") { repo.clearInputs() } })
             }
             // Keep the action in reach even when the user imported several hundred files.
             item("start") {
                 Column {
                     CouiPrimaryButton(
-                        text = stringResource(R.string.start_conversion, inputs.size),
+                        text = when {
+                            !restoring -> "开始压缩"
+                            restoreMode == RestoreMode.BOTH -> "同时还原预览和噪点"
+                            restoreMode == RestoreMode.PREVIEW -> "恢复 JPEG 预览"
+                            restoreMode == RestoreMode.ORIGINAL -> "还原原始噪点"
+                            else -> "开始还原"
+                        },
+                        enabled = !restoring || restoreMode != RestoreMode.NONE,
                         height = 52.dp,
                         onClick = {
                             val pending = repo.inputs.value
-                            if (pending.isNotEmpty()) {
+                            if (pending.isNotEmpty() && (!restoring || restoreMode != RestoreMode.NONE)) {
                                 if (!LiveActivityHelper.isPostNotificationsGranted(context))
                                     actions.onRequestNotifPermission()
-                                if (repo.enqueueNewBatch(pending, config).isNotEmpty()) {
+                                if (repo.enqueueNewBatch(pending, batchConfig).isNotEmpty()) {
                                     repo.clearInputs()
-                                    filter = 0
                                     scope.launch { listState.scrollToItem(0) }
                                 }
                             }
@@ -1679,62 +1651,93 @@ private fun ConvertTasksMergedScreen(
                 GroupItem(idx, inputs.size) { InputCompactRow(input) { repo.removeInput(input.uriString) } }
             }
         }
-        if (tasks.isNotEmpty()) {
+        if (inProgress.isNotEmpty()) {
             item("task_header") {
-                GalleryGroupHeader(title = if (activeCount > 0) stringResource(R.string.running_count, activeCount) else "任务记录",
-                    trailing = {
-                        if (activeCount > 0) AnchoredTextAction("停止全部", onClickWithRect = { originRect ->
-                            onShowConfirmDialog(
-                                originRect,
-                                "停止全部转换？",
-                                "当前转换与排队中的任务都将取消，已完成的文件不受影响。",
-                                "停止",
-                                "取消",
-                                true,
-                                { repo.requestCancel() },
-                            )
-                        }) else if (tasks.any { it.isTerminal }) AnchoredTextAction("清除记录", onClickWithRect = { originRect ->
-                            onShowConfirmDialog(
-                                originRect,
-                                context.getString(R.string.clear_records_title),
-                                context.getString(R.string.clear_records_body),
-                                "清除",
-                                context.getString(android.R.string.cancel),
-                                true,
-                                {
-                                    repo.clearTerminalTasks()
-                                    filter = 0
-                                },
-                            )
-                        })
+                GalleryGroupHeader(title = stringResource(R.string.running_count, activeCount), trailing = {
+                    AnchoredTextAction("停止全部") { rect ->
+                        onShowConfirmDialog(rect, "停止全部处理？", "将取消正在处理和排队的任务，已生成的文件不受影响。",
+                            "停止", "取消", true, { repo.requestCancel() })
+                    }
+                })
+            }
+            itemsIndexed(inProgress, key = { _, task -> task.id }) { idx, task ->
+                GroupItem(idx, inProgress.size, modifier = Modifier.animateItem(
+                    placementSpec = spring(stiffness = 340f, dampingRatio = 0.88f),
+                )) { TaskCompactItem(task) { retry(task) } }
+            }
+        }
+        if (unfinished.isNotEmpty()) {
+            item("unfinished_header") {
+                GalleryGroupHeader(title = "未完成 ${unfinished.size} 张", trailing = {
+                    if (doneTasks.isEmpty()) AnchoredTextAction("清除记录", ::clearHistory)
+                })
+            }
+            itemsIndexed(unfinished, key = { _, task -> task.id }) { idx, task ->
+                val row = if (task.id in missing) task.copy(status = TaskItem.Status.FAILED,
+                    error = "输出文件已被移动或删除") else task
+                GroupItem(idx, unfinished.size, modifier = Modifier.animateItem()) {
+                    TaskCompactItem(row) { retry(task) }
+                }
+            }
+        }
+        if (doneTasks.isNotEmpty()) {
+            item("summary") {
+                Column(Modifier.animateItem()) {
+                    GalleryGroupHeader(title = "已完成 ${doneTasks.size} 张", trailing = {
+                        AnchoredTextAction("清除记录", ::clearHistory)
                     })
-            }
-            if (showFilter) item("filter") {
-                Box(Modifier.padding(bottom = 12.dp)) {
-                    CouiChipTabs(options = listOf("全部", "进行中", "已完成", "未成功"), selectedIndex = filter,
-                        onSelectedChange = { filter = it }, expand = true)
+                    if (doneTasks.size > 1) {
+                        Text(TypeScale.keepUnitNonBreaking(sizeSummary),
+                            style = CouiType.metricBodyS, color = colors.labelSecondary,
+                            modifier = Modifier.padding(start = 18.dp, end = 18.dp, bottom = 12.dp))
+                    }
                 }
             }
-            if (filtered.isEmpty()) item("no_matches") {
-                Box(Modifier.fillMaxWidth().height(90.dp), contentAlignment = Alignment.Center) {
-                    Text("暂无符合条件的任务", style = CouiType.bodyM, color = colors.labelSecondary)
-                }
-            }
-            itemsIndexed(filtered, key = { _, task -> task.id }, contentType = { _, _ -> "task" }) { idx, task ->
-                GroupItem(idx, filtered.size) {
-                    TaskCompactItem(task, onViewResult = { onOpenResults(task.id) }, onRetry = {
-                        scope.launch {
-                            val item = withContext(Dispatchers.IO) {
-                                runCatching { repo.buildInputFromUri(Uri.parse(task.input.uriString), task.input.displayName) }.getOrNull()
-                            }
-                            if (item == null) Toast.makeText(context, "无法读取原文件，请重新添加", Toast.LENGTH_SHORT).show()
-                            else {
-                                repo.enqueueNewBatch(listOf(item), task.config)
-                                filter = 0
-                                listState.scrollToItem(0)
+            itemsIndexed(doneTasks, key = { _, item -> item.id }) { idx, task ->
+                GroupItem(
+                    index = idx,
+                    count = doneTasks.size,
+                    isAboveDetaching = activeIdx > 0 && idx == activeIdx - 1,
+                    isBelowDetaching = activeIdx >= 0 && idx == activeIdx + 1,
+                    detachProgressProvider = detailOpenProgressProvider,
+                    modifier = Modifier.animateItem(placementSpec = spring(stiffness = 340f, dampingRatio = 0.88f))
+                        .onGloballyPositioned { coords ->
+                            // Capture full card bounds in root coordinates while unscaled/unhidden
+                            // so detail open & close morphs expand from and land into the exact card.
+                            if (hiddenCardId != task.id) {
+                                val b = coords.boundsInRoot()
+                                cardBoundsById[task.id] = Rect(
+                                    kotlin.math.round(b.left).toInt(),
+                                    kotlin.math.round(b.top).toInt(),
+                                    kotlin.math.round(b.right).toInt(),
+                                    kotlin.math.round(b.bottom).toInt(),
+                                )
                             }
                         }
-                    })
+                        .graphicsLayer {
+                            alpha = if (hiddenCardId == task.id) 0f else 1f
+                        },
+                ) {
+                    ResultFileRow(
+                        task,
+                        onOpenDetail = {
+                            val bounds = cardBoundsById[task.id]?.let { Rect(it) }
+                            onShowDetailDialog(bounds, { cardBoundsById[task.id]?.let { Rect(it) } },
+                                task, idx > 0, idx < doneTasks.lastIndex)
+                        },
+                        onRestore = {
+                            val uri = task.outputUri ?: task.outputPath?.let { Uri.fromFile(java.io.File(it)).toString() }
+                            if (uri != null) {
+                                val name = task.outputPath?.substringAfterLast('/') ?: task.input.displayName
+                                repo.addInputs(listOf(InputItem(uri, name, task.outputBytes, thumbCachePath = task.thumbCachePath)))
+                                val archived = task.hasArchivedPreview()
+                                onPickRestore(RestoreMode.of(archived,
+                                    !archived || (task.hasNoiseData() && restoreMode.noise)))
+                            }
+                        },
+                        onExport = { actions.onExportDocument(task) },
+                        onShare = { shareOutput(context, task) },
+                    )
                 }
             }
         }
@@ -1757,7 +1760,7 @@ private fun InputCompactRow(input: InputItem, onRemove: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         // Concentric with 24 dp GroupItem card: 14 dp inset + 10 dp smooth corner = 24 dp.
-        ThumbnailBox(path = input.thumbCachePath, modifier = Modifier.size(44.dp).clip(SmoothRoundedCornerShape(10.dp)))
+        PhotoThumbnail(input)
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -1768,12 +1771,11 @@ private fun InputCompactRow(input: InputItem, onRemove: () -> Unit) {
                 overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(4.dp))
-            val tags = buildList {
-                add(DngPipeline.fmtBytes(input.sizeBytes))
-                if (input.hasPrivateData == true) add("RawMax")
-                if (input.hasUltraHdr == true) add("HDR")
-            }.joinToString(" · ")
-            Text(TypeScale.formatMixedText(tags), style = CouiType.bodyXs, color = colors.labelSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(TypeScale.keepUnitNonBreaking(DngPipeline.fmtBytes(input.sizeBytes)), style = CouiType.metricBodyS, color = colors.labelSecondary)
+                if (input.hasUltraHdr == true) Text("HDR", style = CouiType.badgeLabel, color = colors.labelSecondary)
+                if (input.hasPrivateData == true) Text("可还原噪点", style = CouiType.bodyS, color = colors.labelSecondary)
+            }
         }
         Spacer(Modifier.width(4.dp))
         Box(
@@ -1795,7 +1797,7 @@ private fun InputCompactRow(input: InputItem, onRemove: () -> Unit) {
 }
 
 @Composable
-private fun TaskCompactItem(t: TaskItem, onViewResult: () -> Unit, onRetry: () -> Unit) {
+private fun TaskCompactItem(t: TaskItem, onRetry: () -> Unit) {
     val colors = LocalCouiColors.current
     val statusText = when (t.status) {
         TaskItem.Status.RUNNING -> "处理中"
@@ -1812,255 +1814,80 @@ private fun TaskCompactItem(t: TaskItem, onViewResult: () -> Unit, onRetry: () -
         TaskItem.Status.QUEUED -> colors.labelSecondary
     }
 
-    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                t.input.displayName,
-                style = CouiType.headlineXs,
-                color = colors.labelPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Spacer(Modifier.width(10.dp))
-            Text(statusText, style = CouiType.bodyS, color = statusColor, maxLines = 1)
-        }
-
-        if (t.status == TaskItem.Status.RUNNING || t.status == TaskItem.Status.QUEUED) {
-            Spacer(Modifier.height(10.dp))
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        PhotoThumbnail(t.input, t.thumbCachePath)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(modifier = Modifier.weight(1f)) {
-                    CouiLinearProgress(
-                        progress = t.overallPercent.coerceIn(0, 100) / 100f,
-                        color = colors.primary,
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
-                Text("${t.overallPercent}%", style = CouiType.progressPercent, color = colors.labelSecondary)
-            }
-            Spacer(Modifier.height(6.dp))
-            Text(
-                TypeScale.formatMixedText(if (t.speedText.isNotBlank()) "${t.phase} · ${t.speedText}" else t.phase),
-                style = CouiType.metricBodyXs,
-                color = colors.labelSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-
-        if (t.status == TaskItem.Status.DONE) {
-            Spacer(Modifier.height(8.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        TypeScale.formatMixedText("${DngPipeline.fmtBytes(t.originalBytes)} → ${DngPipeline.fmtBytes(t.outputBytes)}"),
-                        style = CouiType.metricBodyS,
-                        color = colors.labelPrimary,
-                    )
-                    val tag = buildString {
-                        append(previewModeDisplayLabel(t.previewModeUsed ?: t.config.previewMode.fileTag))
-                        if (t.detailReport.contains("FP16 无损 JPEG XL") || t.detailReport.contains("FP16 无损 JXL")) append(" · FP16")
-                        if (!t.restoreDone && t.detailReport.contains("仅压缩，未执行降噪")) append(" · 仅压缩未降噪")
-                        append(restoreResultSuffix(t.restoreDone))
-                        if (t.sizeChangeLabel.isNotBlank()) append(" · ${t.sizeChangeLabel}")
-                    }
-                    Spacer(Modifier.height(4.dp))
-                    Text(tag, style = CouiType.bodyS, color = colors.labelSecondary)
-                }
-                Spacer(Modifier.width(8.dp))
-                CouiSecondaryButton(
-                    text = "查看",
-                    onClick = onViewResult,
-                    fullWidth = false,
-                    height = 48.dp,
+                Text(
+                    t.input.displayName,
+                    style = CouiType.headlineXs,
+                    color = colors.labelPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
+                Spacer(Modifier.width(10.dp))
+                Text(statusText, style = CouiType.bodyS, color = statusColor, maxLines = 1)
             }
-        }
 
-        if (t.status == TaskItem.Status.FAILED || t.status == TaskItem.Status.CANCELLED) {
-            if (!t.error.isNullOrBlank() && t.status == TaskItem.Status.FAILED) {
+            if (t.status == TaskItem.Status.RUNNING) {
+                Spacer(Modifier.height(10.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        CouiLinearProgress(
+                            progress = t.overallPercent.coerceIn(0, 100) / 100f,
+                            color = colors.primary,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Text("${t.overallPercent}%", style = CouiType.progressPercent, color = colors.labelSecondary)
+                }
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    sanitizeUserError(t.error),
-                    style = CouiType.noteError,
-                    color = colors.error,
-                    maxLines = 2,
+                    TypeScale.formatMixedText(t.phase),
+                    style = CouiType.bodyS,
+                    color = colors.labelSecondary,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            if (t.isTerminal) {
-                Spacer(Modifier.height(8.dp))
-                CouiSecondaryButton(
-                    text = if (t.status == TaskItem.Status.FAILED) "重试" else "重新转换",
-                    onClick = onRetry,
-                    fullWidth = false,
-                    height = 48.dp,
-                )
-            }
-        }
-    }
-}
 
-// ---------------------------------------------------------------------------
-// Tab 2: Results
-// ---------------------------------------------------------------------------
-
-@Composable
-private fun ResultsScreen(
-    tasks: List<TaskItem>,
-    actions: ScreenActions,
-    listState: LazyListState,
-    detailId: String?,
-    hiddenCardId: String?,
-    detailOpenProgressProvider: () -> Float,
-    setDetail: (String?) -> Unit,
-    onShowDetailDialog: (Rect?, (() -> Rect?)?, TaskItem, Boolean, Boolean) -> Unit,
-) {
-    val context = LocalContext.current
-    val colors = LocalCouiColors.current
-    val candidates = remember(tasks) {
-        tasks.filter { it.status == TaskItem.Status.DONE && (!it.outputPath.isNullOrBlank() || !it.outputUri.isNullOrBlank()) }
-    }
-    val missing by produceState<Set<String>>(emptySet(), candidates) {
-        value = withContext(Dispatchers.IO) {
-            candidates.filterNot {
-                com.imaging.capability.engine.OutputStorage.exists(context, it.outputPath, it.outputUri)
-            }.mapTo(mutableSetOf()) { it.id }
-        }
-    }
-    val doneTasks = remember(candidates, missing) { candidates.filterNot { it.id in missing } }
-    val detailTask = remember(doneTasks, detailId) { doneTasks.firstOrNull { it.id == detailId } }
-    val cardBoundsById = remember { mutableMapOf<String, Rect>() }
-    val shownDetailId = remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(detailId, missing) {
-        if (detailId != null && detailId in missing) {
-            Toast.makeText(context, "找不到输出文件，请重新转换", Toast.LENGTH_SHORT).show()
-            setDetail(null)
-        }
-    }
-    LaunchedEffect(detailTask?.id) {
-        val dt = detailTask
-        if (dt != null && shownDetailId.value != dt.id) {
-            // When arriving from Tab 0's "查看" button, wait one frame for the Results card to lay
-            // out so the detail sheet still morphs cleanly from the exact result card bounds.
-            if (cardBoundsById[dt.id] == null) {
-                delay(16)
-            }
-            shownDetailId.value = dt.id
-            val dtIdx = doneTasks.indexOfFirst { it.id == dt.id }
-            val originTopFlat = dtIdx > 0
-            val originBottomFlat = dtIdx >= 0 && dtIdx < doneTasks.lastIndex
-            val origin = cardBoundsById[dt.id]?.let { Rect(it) }
-            onShowDetailDialog(
-                origin,
-                { cardBoundsById[dt.id]?.let { Rect(it) } },
-                dt,
-                originTopFlat,
-                originBottomFlat,
-            )
-        } else if (dt == null) {
-            shownDetailId.value = null
-        }
-    }
-    val (totalIn, totalOut, sizeSummary) = remember(doneTasks) {
-        val tin = doneTasks.sumOf { it.originalBytes }
-        val tout = doneTasks.sumOf { it.outputBytes }
-        val summary = if (tin > 0) {
-            val deltaPct = (1.0 - tout.toDouble() / tin) * 100.0
-            val absStr = String.format(Locale.US, "%.1f%%", kotlin.math.abs(deltaPct))
-            when {
-                deltaPct > 0.05 -> "减小 $absStr"
-                deltaPct < -0.05 -> "增大 $absStr"
-                else -> "体积不变"
-            }
-        } else ""
-        Triple(tin, tout, summary)
-    }
-
-    val resDensity = androidx.compose.ui.platform.LocalDensity.current.density
-    val resTopBandPx = (WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 12.dp).value * resDensity
-    val resBotBandPx = (WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 84.dp).value * resDensity
-    val resListHeightPx = remember { mutableIntStateOf(0) }
-    val resNeedTopBlur by remember(listState) {
-        derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0 }
-    }
-    val resNeedBotBlur by remember(listState) { derivedStateOf { listState.canScrollForward } }
-    val resEdgeBlurEffect = remember(resListHeightPx.intValue, resTopBandPx, resBotBandPx, resNeedTopBlur, resNeedBotBlur, resDensity) {
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
-            resListHeightPx.intValue > 2 && (resNeedTopBlur || resNeedBotBlur)
-        ) {
-            com.imaging.capability.ui.material.buildDualEdgeProgressiveBlurEffect(
-                viewHeightPx = resListHeightPx.intValue,
-                topBandPx = if (resNeedTopBlur) resTopBandPx else 0f,
-                botBandPx = if (resNeedBotBlur) resBotBandPx else 0f,
-                maxBlurPx = (10.5f * resDensity).coerceIn(26f, 40f),
-            )
-        } else null
-    }
-    LazyColumn(
-        state = listState,
-        modifier = Modifier
-            .fillMaxSize()
-            .onSizeChanged { resListHeightPx.intValue = it.height }
-            .graphicsLayer { renderEffect = resEdgeBlurEffect },
-        contentPadding = galleryListInsets(),
-    ) {
-        item("res_header") { GalleryLargeHeader(title = "结果") }
-        if (doneTasks.isEmpty()) {
-            item("res_empty") {
-                EmptyLibrary(
-                    kind = EmptyStateKind.RESULTS,
-                    title = stringResource(R.string.empty_results),
-                    hint = stringResource(R.string.empty_results_body),
-                    modifier = Modifier.fillMaxWidth().fillParentMaxHeight(.76f).padding(horizontal = 16.dp),
-                )
-            }
-        } else {
-            item("summary") {
-                Column(Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 22.dp)) {
-                    Text(TypeScale.formatMixedText("共 ${doneTasks.size} 项 · $sizeSummary"), style = CouiType.metricBodyM, color = colors.labelSecondary)
+            if (t.status == TaskItem.Status.FAILED || t.status == TaskItem.Status.CANCELLED) {
+                if (!t.error.isNullOrBlank() && t.status == TaskItem.Status.FAILED) {
                     Spacer(Modifier.height(6.dp))
-                    Text(TypeScale.formatMixedText("${DngPipeline.fmtBytes(totalIn)} → ${DngPipeline.fmtBytes(totalOut)}"),
-                        style = CouiType.metricDisplay, color = colors.labelPrimary)
+                    Text(
+                        sanitizeUserError(t.error),
+                        style = CouiType.noteError,
+                        color = colors.error,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
-            }
-            val activeIdx = if (hiddenCardId != null) doneTasks.indexOfFirst { it.id == hiddenCardId } else -1
-            itemsIndexed(doneTasks, key = { _, item -> item.id }, contentType = { _, _ -> "result" }) { idx, task ->
-                GroupItem(
-                    index = idx,
-                    count = doneTasks.size,
-                    isAboveDetaching = activeIdx > 0 && idx == activeIdx - 1,
-                    isBelowDetaching = activeIdx >= 0 && idx == activeIdx + 1,
-                    detachProgressProvider = detailOpenProgressProvider,
-                    modifier = Modifier
-                        .onGloballyPositioned { coords ->
-                            // Capture full card bounds in root coordinates while unscaled/unhidden
-                            // so detail open & close morphs expand from and land into the exact card.
-                            if (hiddenCardId != task.id) {
-                                val b = coords.boundsInRoot()
-                                cardBoundsById[task.id] = Rect(
-                                    kotlin.math.round(b.left).toInt(),
-                                    kotlin.math.round(b.top).toInt(),
-                                    kotlin.math.round(b.right).toInt(),
-                                    kotlin.math.round(b.bottom).toInt(),
-                                )
-                            }
-                        }
-                        .graphicsLayer {
-                            alpha = if (hiddenCardId == task.id) 0f else 1f
-                        },
-                ) {
-                    ResultFileRow(
-                        task,
-                        onOpenDetail = { setDetail(task.id) },
-                        onExport = { actions.onExportDocument(task) },
-                        onShare = { shareOutput(context, task) },
+                if (t.isTerminal) {
+                    Spacer(Modifier.height(8.dp))
+                    CouiSecondaryButton(
+                        text = if (t.status == TaskItem.Status.FAILED) "重试" else "重新处理",
+                        onClick = onRetry,
+                        fullWidth = false,
+                        height = 48.dp,
                     )
                 }
             }
+            if (t.status == TaskItem.Status.QUEUED) {
+                Spacer(Modifier.height(4.dp))
+                Text(TypeScale.keepUnitNonBreaking(DngPipeline.fmtBytes(t.originalBytes)), style = CouiType.metricBodyS, color = colors.labelSecondary)
+            }
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Result detail and sharing
+// ---------------------------------------------------------------------------
 
 private data class ResultMetricRow(val label: String, val value: String)
 
@@ -2072,23 +1899,20 @@ private fun parseResultMetrics(dt: TaskItem): List<ResultMetricRow> {
     if (resMatch != null) {
         rows.add(ResultMetricRow("分辨率", resMatch.groupValues[1]))
     }
-    val isFp16Out = report.contains("FP16 无损 JPEG XL") || report.contains("FP16 无损 JXL")
-    rows.add(ResultMetricRow("编码格式", if (isFp16Out) "RAW → FP16 无损 JPEG XL" else "RAW → JPEG XL 无损"))
     val previewBase = previewModeDisplayLabel(dt.previewModeUsed ?: dt.config.previewMode.fileTag)
     val previewVal = when {
-        dt.config.previewMode == PreviewMode.REMOVE -> "已移除（不含 HDR）"
+        dt.previewModeUsed == "无内嵌预览" || dt.config.previewMode == PreviewMode.REMOVE -> "无预览"
         report.contains("piGainMap") || report.contains("Gain Map:") && !report.contains("Gain Map: 无") && !report.contains("未嵌入") ->
-            "$previewBase · 含 HDR"
+            "$previewBase（含 HDR）"
         else -> previewBase
     }
     rows.add(ResultMetricRow("内嵌预览", previewVal))
     val noiseVal = when {
         dt.restoreDone -> "已还原原始噪点"
-        report.contains("mode=1") && report.contains("profile=frame_rgb") ->
-            if (dt.config.keepPrivateData) "跨机型本帧拟合去噪（可还原）" else "跨机型本帧拟合去噪"
+        dt.config.restoreMode == RestoreMode.PREVIEW -> "RAW 数据未变"
         report.contains("mode=1") || report.contains("mode=2") ->
-            if (dt.config.keepPrivateData) "可逆去噪（可还原）" else "可逆去噪"
-        report.contains("仅压缩，未执行降噪") -> "仅压缩，未执行降噪"
+            if (dt.hasNoiseData()) "已去噪，可还原" else "已去噪"
+        report.contains("仅压缩，未执行降噪") -> "未去噪"
         else -> "保留原始像素"
     }
     rows.add(ResultMetricRow("噪点处理", noiseVal))
@@ -2115,8 +1939,8 @@ private fun ResultDetailDialogBody(
     val innerCardBg = if (colors.isDark) Color(0x1CFFFFFF) else Color(0x0C000000)
     val savedBytes = dt.originalBytes - dt.outputBytes
     val deltaHeadline = when {
-        savedBytes > 0 -> "${dt.sizeChangeLabel} · 节省 ${DngPipeline.fmtBytes(savedBytes)}"
-        savedBytes < 0 -> "${dt.sizeChangeLabel} · 增加 ${DngPipeline.fmtBytes(-savedBytes)}"
+        savedBytes > 0 -> "节省 ${DngPipeline.fmtBytes(savedBytes)}（${dt.ratioText}）"
+        savedBytes < 0 -> "增加 ${DngPipeline.fmtBytes(-savedBytes)}（${dt.ratioText}）"
         else -> "体积无变化"
     }
     val deltaColor = if (savedBytes > 0) colors.primary else colors.labelSecondary
@@ -2136,7 +1960,7 @@ private fun ResultDetailDialogBody(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    "转换详情",
+                    "处理详情",
                     style = CouiType.headlineS,
                     color = colors.labelPrimary,
                 )
@@ -2169,7 +1993,7 @@ private fun ResultDetailDialogBody(
             ) {
                 Text(
                     text = TypeScale.keepUnitNonBreaking("${DngPipeline.fmtBytes(dt.originalBytes)} → ${DngPipeline.fmtBytes(dt.outputBytes)}"),
-                    style = CouiType.headlineL,
+                    style = CouiType.metricDisplay,
                     color = colors.labelPrimary,
                 )
                 Spacer(Modifier.height(4.dp))
@@ -2187,8 +2011,7 @@ private fun ResultDetailDialogBody(
                     .clip(SmoothRoundedCornerShape(22.dp))
                     .background(innerCardBg),
             ) {
-                metrics.forEachIndexed { i, row ->
-                    if (i > 0) GalleryDivider()
+                metrics.forEach { row ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2203,11 +2026,9 @@ private fun ResultDetailDialogBody(
                         Spacer(Modifier.width(12.dp))
                         Text(
                             text = TypeScale.keepUnitNonBreaking(row.value),
-                            style = CouiType.tabularS,
+                            style = CouiType.prose,
                             color = colors.labelPrimary,
                             textAlign = TextAlign.End,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
                     }
@@ -2246,9 +2067,23 @@ internal fun previewModeDisplayLabel(fileTagOrStoredLabel: String?): String = wh
     else -> fileTagOrStoredLabel?.takeIf { it.isNotBlank() } ?: "保留原始 JPEG 预览"
 }
 
-/** [TaskItem.restoreDone] records OPPO's reverse-restore step, not forward noise reduction. */
-internal fun restoreResultSuffix(restoreDone: Boolean): String =
-    if (restoreDone) " · 已还原原始噪点" else ""
+/** Describe the effect on the photo. The internal encoding is independent of this label. */
+internal fun TaskItem.resultLabel(): String = when {
+    config.restoreMode == RestoreMode.BOTH && restoreDone -> "已还原预览和噪点"
+    restoreDone -> "已还原原始噪点"
+    config.restoreMode == RestoreMode.PREVIEW -> "已恢复相册预览"
+    previewModeUsed == "无内嵌预览" -> "已压缩，无预览"
+    hasArchivedPreview() -> "已归档"
+    detailReport.contains("mode=1") || detailReport.contains("mode=2") -> "已去噪并压缩"
+    else -> "已压缩"
+}
+
+private fun TaskItem.hasArchivedPreview() =
+    previewModeUsed == "已保留 JPEG XL 预览" ||
+        (config.previewMode == PreviewMode.JXL_LOSSLESS && previewModeUsed != "无内嵌预览")
+
+private fun TaskItem.hasNoiseData() = !restoreDone && config.keepPrivateData &&
+    !detailReport.contains("DNGPrivateData=false") && !detailReport.contains("仅压缩，未执行降噪")
 
 @Composable
 private fun ResultFileRow(
@@ -2256,6 +2091,7 @@ private fun ResultFileRow(
     onOpenDetail: () -> Unit,
     onExport: () -> Unit,
     onShare: () -> Unit,
+    onRestore: () -> Unit,
 ) {
     val colors = LocalCouiColors.current
     // Concentric card layout: 14 dp inset + 10 dp smooth thumbnail corner = 24 dp card corner.
@@ -2264,37 +2100,28 @@ private fun ResultFileRow(
             Modifier
                 .fillMaxWidth()
                 .clip(SmoothRoundedCornerShape(12.dp))
-                .clickable(role = Role.Button, onClickLabel = "查看转换详情", onClick = onOpenDetail)
+                .clickable(role = Role.Button, onClickLabel = "查看处理详情", onClick = onOpenDetail)
                 .padding(end = 4.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ThumbnailBox(
-                path = t.thumbCachePath ?: t.input.thumbCachePath,
-                modifier = Modifier.size(52.dp).clip(SmoothRoundedCornerShape(10.dp)),
-                fallbackExifPath = t.outputPath,
-                fallbackExifUri = t.outputUri ?: t.input.uriString,
-            )
+            PhotoThumbnail(t.input, t.thumbCachePath, t.outputPath, t.outputUri)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(t.input.displayName, style = CouiType.headlineXs,
                     color = colors.labelPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.height(4.dp))
-                val delta = t.sizeChangeLabel.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
-                Text(TypeScale.formatMixedText("${DngPipeline.fmtBytes(t.originalBytes)} → ${DngPipeline.fmtBytes(t.outputBytes)}$delta"),
+                Text(TypeScale.keepUnitNonBreaking("${DngPipeline.fmtBytes(t.originalBytes)} → ${DngPipeline.fmtBytes(t.outputBytes)}"),
                     style = CouiType.metricBodyS, color = colors.labelSecondary)
             }
             Image(painterResource(R.drawable.ic_nav_chevron), null, modifier = Modifier.size(18.dp),
                 colorFilter = ColorFilter.tint(colors.labelSecondary))
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            val rowSubtitle = buildString {
-                append(previewModeDisplayLabel(t.previewModeUsed ?: t.config.previewMode.fileTag))
-                if (t.detailReport.contains("FP16 无损 JPEG XL") || t.detailReport.contains("FP16 无损 JXL")) append(" · FP16")
-                if (!t.restoreDone && t.detailReport.contains("仅压缩，未执行降噪")) append(" · 仅压缩未降噪")
-                append(restoreResultSuffix(t.restoreDone))
-            }
-            Text(rowSubtitle, style = CouiType.bodyS,
+            Text(t.resultLabel(), style = CouiType.prose,
                 color = colors.labelSecondary, modifier = Modifier.weight(1f))
+            if (t.hasArchivedPreview() || t.hasNoiseData()) {
+                TextAction("还原", onRestore)
+            }
             TextAction("分享", onShare)
             TextAction("导出", onExport)
         }
@@ -2305,7 +2132,7 @@ private fun shareOutput(context: Context, t: TaskItem) {
     val path = t.outputPath
     val uriStr = t.outputUri
     if (!com.imaging.capability.engine.OutputStorage.exists(context, path, uriStr)) {
-        Toast.makeText(context, "找不到输出文件，请重新转换", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "找不到已保存的照片，请重新处理", Toast.LENGTH_SHORT).show()
         return
     }
     try {
@@ -2478,13 +2305,13 @@ private fun LicenseNoticeDialogBody(onDismiss: () -> Unit) {
                     )
                     Spacer(Modifier.height(10.dp))
                     listOf(
-                        "RAWMax 可逆去噪恢复与 JPEG XL 无损编码组件：Apache License 2.0",
+                        "RAW Max 可逆去噪与 JPEG XL 无损编码组件采用 Apache License 2.0",
                         "JPEG 无损转码与 JPEG XL 解码内核：Copyright (c) the JPEG XL Project Authors（BSD 3-Clause）",
                         "Brotli：Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors（MIT）",
                         "Highway / skcms：Copyright Google Inc.（Apache-2.0 / BSD）",
-                        "OPPO RAW Max 可逆去噪查找表：基于开源可逆去噪恢复参数整理。",
+                        "OPPO RAW Max 可逆去噪查找表基于开源还原参数整理。",
                         "界面控件：在 ColorOS 设备上运行时调用系统自带的 COUI 控件，本应用不分发其源码或二进制。",
-                        "无损 JPEG XL 预览遵循 DNG 1.7.1 规范：兼容的主预览与 HDR 增益图采用 JPEG 无损转码（可逐字节还原原 JPEG，不恢复有损压缩已丢弃的信息）；特殊格式自动改为无损像素编码。「移除预览」会同时移除内嵌 JPEG 与增益图。",
+                        "JPEG XL 预览遵循 DNG 1.7.1 规范。兼容的 JPEG 预览和 HDR 增益图可逐字节还原。其他格式仅保留解码后的像素。移除预览会同时移除增益图。",
                         "原始噪点还原结果经过 SHA-256 逐字节校验。",
                         "各开源组件许可证全文随安装包附带。",
                     ).forEach { item ->
@@ -2518,32 +2345,40 @@ private val studioThumbCache = object : android.util.LruCache<String, android.gr
         (value.byteCount / 1024).coerceAtLeast(1)
 }
 
+private val thumbnailReads = Dispatchers.IO.limitedParallelism(2)
+
 @Composable
-private fun ThumbnailBox(
-    path: String?,
-    modifier: Modifier = Modifier,
+private fun PhotoThumbnail(
+    input: InputItem,
+    cachedPath: String? = null,
     fallbackExifPath: String? = null,
-    fallbackExifUri: String? = null,
+    outputUri: String? = null,
 ) {
+    val modifier = Modifier.size(52.dp).clip(SmoothRoundedCornerShape(10.dp))
+    val path = cachedPath ?: input.thumbCachePath
+    val fallbackExifUri = outputUri ?: input.uriString
     val context = LocalContext.current
     val colors = LocalCouiColors.current
     val cacheKey = remember(path, fallbackExifPath, fallbackExifUri) {
-        if (path.isNullOrBlank()) "" else if (path.contains("_v2_")) path else "$path|o"
+        if (path.isNullOrBlank()) "uri:$fallbackExifUri" else if (path.contains("_v2_")) path else "$path|o"
     }
     val initialBitmap = remember(cacheKey) {
-        if (cacheKey.isBlank()) null else studioThumbCache.get(cacheKey)?.takeIf { !it.isRecycled }
+        studioThumbCache.get(cacheKey)?.takeIf { !it.isRecycled }
     }
     val bitmap by produceState<android.graphics.Bitmap?>(initialValue = initialBitmap, cacheKey) {
-        if (path.isNullOrBlank()) {
-            value = null
-            return@produceState
-        }
         val cached = studioThumbCache.get(cacheKey)
         if (cached != null && !cached.isRecycled) {
             value = cached
             return@produceState
         }
-        value = withContext(Dispatchers.IO) {
+        // Let the embedded-preview probe win first. Older records and files without a
+        // usable embedded JPEG can still have an upright MediaStore thumbnail.
+        if (path.isNullOrBlank()) delay(120)
+        value = withContext(thumbnailReads) {
+            fun systemThumb() = runCatching {
+                context.contentResolver.loadThumbnail(Uri.parse(fallbackExifUri), android.util.Size(192, 192), null)
+            }.getOrNull()?.also { studioThumbCache.put(cacheKey, it) }
+            if (path.isNullOrBlank() || !File(path).isFile) return@withContext systemThumb()
             try {
                 val opts = BitmapFactory.Options().apply {
                     inJustDecodeBounds = true
@@ -2554,7 +2389,7 @@ private fun ThumbnailBox(
                 opts.inJustDecodeBounds = false
                 opts.inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
                 opts.inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
-                val decoded = BitmapFactory.decodeFile(path, opts) ?: return@withContext null
+                val decoded = BitmapFactory.decodeFile(path, opts) ?: return@withContext systemThumb()
                 var orient = 1
                 if (!path.contains("_v2_")) {
                     // Legacy cached thumbs created before upright-baking: recover EXIF orientation from
@@ -2571,7 +2406,7 @@ private fun ThumbnailBox(
                             )
                         }.getOrDefault(1)
                     }
-                    if (orient !in 2..8 && !fallbackExifUri.isNullOrBlank()) {
+                    if (orient !in 2..8 && fallbackExifUri.isNotBlank()) {
                         orient = runCatching {
                             context.contentResolver.openInputStream(Uri.parse(fallbackExifUri))?.use { ins ->
                                 androidx.exifinterface.media.ExifInterface(ins).getAttributeInt(
@@ -2599,8 +2434,8 @@ private fun ThumbnailBox(
             modifier = modifier.background(colors.card),
         )
     } else {
-        Box(modifier = modifier.background(colors.card), contentAlignment = Alignment.Center) {
-            Text("RAW", style = CouiType.tag.copy(fontSize = 9.sp, lineHeight = 12.sp), color = colors.labelTertiary)
+        Box(modifier = modifier.background(colors.chipGroupBg), contentAlignment = Alignment.Center) {
+            Text(input.displayName.substringAfterLast('.', "DNG").take(4).uppercase(Locale.ROOT), style = CouiType.tag.copy(fontSize = 9.sp, lineHeight = 12.sp), color = colors.labelTertiary)
         }
     }
 }

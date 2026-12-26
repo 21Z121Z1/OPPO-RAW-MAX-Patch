@@ -573,8 +573,8 @@ JNIEXPORT jbyteArray JNICALL Java_io_rawjxl_RawJxl_encodeU16(
     return arr;
 }
 
-JNIEXPORT void JNICALL Java_io_rawjxl_RawJxl_writeDngFd(
-    JNIEnv* env, jclass, jobject opts, jshortArray pixels, jint stridePixels, jint outFd) {
+static void write_samples(JNIEnv* env, jobject opts, jshortArray pixels, jint stridePixels,
+                          jint outFd, bool ljpeg) {
     if (!opts) {
         throw_rawjxl(env, RAWJXL_ERR_INVALID_ARG, "opts is null");
         return;
@@ -593,15 +593,27 @@ JNIEXPORT void JNICALL Java_io_rawjxl_RawJxl_writeDngFd(
     UtfChars privOwner(env, privOwnerStr);
     copt.private_owner = privOwner.p;
 
-    ShortPin px(env, pixels);
-    if (!pixels && !env->ExceptionCheck()) {
-        throw_rawjxl(env, RAWJXL_ERR_INVALID_ARG, "pixels is null");
+    if (!pixels || stridePixels < 0 || static_cast<uint32_t>(stridePixels) < copt.width ||
+        uint64_t(stridePixels) * copt.height > static_cast<uint64_t>(env->GetArrayLength(pixels))) {
+        throw_rawjxl(env, RAWJXL_ERR_INVALID_ARG, "invalid RAW buffer length");
         return;
     }
-    if (env->ExceptionCheck()) return;
-    int32_t rc = rawjxl_dng_write_fd(&copt, reinterpret_cast<const uint16_t*>(px.p),
-                                     static_cast<size_t>(stridePixels), static_cast<int>(outFd));
+    ShortPin px(env, pixels);
+    if (env->ExceptionCheck() || !px.p) return;
+    const auto* src = reinterpret_cast<const uint16_t*>(px.p);
+    int32_t rc = ljpeg ? rawjxl_dng_write_ljpeg_fd(&copt, src, stridePixels, outFd)
+                        : rawjxl_dng_write_fd(&copt, src, stridePixels, outFd);
     check_rc(env, rc);
+}
+
+JNIEXPORT void JNICALL Java_io_rawjxl_RawJxl_writeDngFd(
+    JNIEnv* env, jclass, jobject opts, jshortArray pixels, jint stridePixels, jint outFd) {
+    write_samples(env, opts, pixels, stridePixels, outFd, false);
+}
+
+JNIEXPORT void JNICALL Java_io_rawjxl_RawJxl_writeLjpegFd(
+    JNIEnv* env, jclass, jobject opts, jshortArray pixels, jint stridePixels, jint outFd) {
+    write_samples(env, opts, pixels, stridePixels, outFd, true);
 }
 
 JNIEXPORT void JNICALL Java_io_rawjxl_RawJxl_writeDngPath(

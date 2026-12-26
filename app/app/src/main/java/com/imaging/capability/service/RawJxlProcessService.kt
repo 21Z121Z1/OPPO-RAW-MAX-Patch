@@ -58,7 +58,7 @@ class RawJxlProcessService : Service() {
         }
 
         acquireWakeLock()
-        startForegroundNow("准备转换", "等待处理队列", "RAW", 0, true, repo.config.value.enableLiveActivity)
+        startForegroundNow("准备处理 DNG", "等待处理", "DNG", 0, true, repo.config.value.enableLiveActivity)
         startWorkerIfNeeded()
         return START_STICKY
     }
@@ -144,7 +144,9 @@ class RawJxlProcessService : Service() {
                         isCancelled = { repo.cancelRequested },
                     )
                 }
-                repo.updateTask(taskId) { result }
+                repo.updateTask(taskId) { current ->
+                    result.copy(thumbCachePath = result.thumbCachePath ?: current.thumbCachePath)
+                }
             } catch (ce: CancellationException) {
                 repo.updateTask(taskId) {
                     it.copy(status = TaskItem.Status.CANCELLED, phase = "已取消", finishedAt = System.currentTimeMillis())
@@ -186,18 +188,18 @@ class RawJxlProcessService : Service() {
 
     private fun updateLiveNotification(t: TaskItem, indeterminate: Boolean, enableLa: Boolean) {
         val title = when (t.status) {
-            TaskItem.Status.DONE -> "已完成 · ${t.input.displayName}"
-            TaskItem.Status.FAILED -> "失败 · ${t.input.displayName}"
-            TaskItem.Status.CANCELLED -> "已取消 · ${t.input.displayName}"
-            else -> "${t.phase} · ${t.overallPercent}%"
+            TaskItem.Status.DONE -> "已完成 ${t.input.displayName}"
+            TaskItem.Status.FAILED -> "处理失败 ${t.input.displayName}"
+            TaskItem.Status.CANCELLED -> "已取消 ${t.input.displayName}"
+            else -> "${t.phase} ${t.overallPercent}%"
         }.take(48)
 
         val text = if (t.status == TaskItem.Status.DONE && t.outputBytes > 0) {
-            "${DngPipeline.fmtBytes(t.originalBytes)} → ${DngPipeline.fmtBytes(t.outputBytes)} · ${t.sizeChangeLabel}"
+            "${DngPipeline.fmtBytes(t.originalBytes)} → ${DngPipeline.fmtBytes(t.outputBytes)}（${t.sizeChangeLabel}）"
         } else if (t.status == TaskItem.Status.FAILED) {
             (t.error ?: "未知错误").take(80)
         } else {
-            "${t.input.displayName} · ${t.phase} · 队列 ${queuePositionText(t.id)}"
+            "${t.input.displayName}（${queuePositionText(t.id)}）"
         }
 
         val shortChip = when (t.status) {

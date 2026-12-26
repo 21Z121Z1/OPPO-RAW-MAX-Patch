@@ -440,7 +440,7 @@ class ColorOS17IntegrationTest {
 
     /**
      * Taps the first media tile exposed by the picker's merged Compose semantics
-     * (`RAW 图片 <name>` / `图片 <name>`). Used by the close/cancel check so it does not depend on
+     * (`DNG 文件 <name>` / `图片 <name>`). Used by the close/cancel check so it does not depend on
      * a hard-coded scroll offset or on touching a user photo outside the app's visible grid.
      */
     private fun tapVisibleMediaCell(): Boolean {
@@ -448,7 +448,7 @@ class ColorOS17IntegrationTest {
             val target = collectA11y().firstOrNull { item ->
                 val d = item.desc.orEmpty()
                 val r = item.clickableBounds
-                (d.startsWith("RAW 图片 ") || d.startsWith("图片 ")) &&
+                (d.startsWith("DNG 文件 ") || d.startsWith("图片 ")) &&
                     r != null && r.width() > 0 && r.height() > 0
             }
             if (target != null) {
@@ -461,17 +461,17 @@ class ColorOS17IntegrationTest {
         return false
     }
 
-    private fun switchToResultsTab(): Boolean {
+    private fun switchToRestoreTab(): Boolean {
         repeat(4) {
-            val target = collectA11y().firstOrNull { it.text == "结果" && it.bounds.width() > 0 }
+            val target = collectA11y().firstOrNull { it.text == "还原" && it.bounds.width() > 0 }
             if (target != null) {
                 val r = target.bounds
                 tap(r.centerX().toFloat(), (r.centerY() - 8).toFloat())
             }
-            if (waitUntil(2500) { nodeExistsWithText("文件总览") || nodeExistsWithText("总体积变化") }) return true
+            if (waitUntil(2500) { nodeExistsWithText("恢复 JPEG 预览") && nodeExistsWithText("还原原始噪点") }) return true
             SystemClock.sleep(400)
         }
-        return nodeExistsWithText("文件总览") || nodeExistsWithText("总体积变化")
+        return nodeExistsWithText("恢复 JPEG 预览") && nodeExistsWithText("还原原始噪点")
     }
 
     private fun tapNodeWithText(text: String): Boolean =
@@ -1966,18 +1966,17 @@ class ColorOS17IntegrationTest {
             sawProgressOrOngoingDuringRun || maxActiveApp > 0 || postDoneNotifs.isNotEmpty())
         saveShot("27_main_task_done_clean_row")?.recycle()
 
-        // Tap bottom navigation "结果" tab via its OWN bounds center (not bar container clickableBounds),
-        // then verify Results content actually rendered.
-        assertTrue("Bottom nav '结果' tab switches to Results screen", switchToResultsTab())
+        // Both directions share the completed rows. The two restore switches must be visible together.
+        assertTrue("Bottom nav switches to restore settings", switchToRestoreTab())
         SystemClock.sleep(500)
-        assertTrue("Results screen shows summary and clean file rows", nodeExistsWithText("文件总览") || nodeExistsWithText("总体积变化"))
+        assertTrue("Completed files stay on the same page", nodeExistsWithText("已完成") && nodeExistsWithText("分享"))
         assertFalse("Dashboard StatColumn card layout removed", nodeExistsWithText("累计输出"))
         saveShot("28_results_clean_dark")?.recycle()
 
         shell("cmd uimode night no")
         SystemClock.sleep(1600)
         val mLight = launchMainFresh()
-        assertTrue("Light mode '结果' tab switches", switchToResultsTab())
+        assertTrue("Light mode restore tab switches", switchToRestoreTab())
         SystemClock.sleep(1200)
         saveShot("29_results_clean_light")?.recycle()
 

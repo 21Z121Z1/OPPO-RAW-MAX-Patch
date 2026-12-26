@@ -617,7 +617,7 @@ class UnifiedMorphMaterialTest {
                 if (n == null) return
                 try {
                     val cd = n.contentDescription?.toString().orEmpty()
-                    if (cd.startsWith("图片 ") || cd.startsWith("RAW 图片 ")) {
+                    if (cd.startsWith("图片 ") || cd.startsWith("DNG 文件 ")) {
                         val r = Rect()
                         n.getBoundsInScreen(r)
                         if (r.width() > 100) matches.add(Rect(r))
