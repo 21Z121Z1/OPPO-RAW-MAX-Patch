@@ -10,6 +10,21 @@ val releaseStorePassword: String? = System.getenv("RELEASE_STORE_PASSWORD")
 val releaseKeyAlias: String? = System.getenv("RELEASE_KEY_ALIAS")
 val releaseKeyPassword: String? = System.getenv("RELEASE_KEY_PASSWORD")
 
+fun resolveGitCommitCount(): Int? = runCatching {
+    val proc = ProcessBuilder("git", "rev-list", "--count", "HEAD")
+        .directory(projectDir)
+        .redirectErrorStream(true)
+        .start()
+    val out = proc.inputStream.bufferedReader().readText().trim()
+    if (proc.waitFor() == 0) out.toIntOrNull() else null
+}.getOrNull()
+
+val resolvedVersionCode: Int = System.getenv("APP_VERSION_CODE")?.toIntOrNull()
+    ?: resolveGitCommitCount()?.coerceAtLeast(6)
+    ?: 6
+val resolvedVersionName: String = System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() }
+    ?: "1.0.$resolvedVersionCode"
+
 android {
     namespace = "com.imaging.capability"
     compileSdk = 36
@@ -19,8 +34,8 @@ android {
         applicationId = "com.imaging.capability"
         minSdk = 30
         targetSdk = 36
-        versionCode = 5
-        versionName = "1.10"
+        versionCode = resolvedVersionCode
+        versionName = resolvedVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
