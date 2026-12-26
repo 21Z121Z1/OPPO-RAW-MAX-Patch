@@ -3627,6 +3627,8 @@ double solve_own_quad_scalar(double y, double g, double a, double b, double prio
     bool vp = (disc >= 0.0) && (tp >= sb) && (xp >= 0.0) && (xp <= 65535.0);
     bool vm = (disc >= 0.0) && (tm >= sb) && (xm >= 0.0) && (xm <= 65535.0);
     bool choose_m = vm && (!vp || (std::fabs(xm - prior) < std::fabs(xp - prior)));
+    if (choose_m) return xm;
+    if (vp) return xp;
     double turn_arg = (g < 0.0) ? (a * g * g / 4.0 - b / a) : 0.0;
     double turn = std::min(std::max(turn_arg, 0.0), 65535.0);
     double r0 = std::fabs(g * sb - y);
@@ -3634,7 +3636,7 @@ double solve_own_quad_scalar(double y, double g, double a, double b, double prio
     double rt = std::fabs(turn + g * std::sqrt(a * turn + b) - y);
     double fallback = (r0 <= r1) ? 0.0 : 65535.0;
     if (rt < std::min(r0, r1)) fallback = turn;
-    return choose_m ? xm : (vp ? xp : fallback);
+    return fallback;
 }
 
 void zero_integer_interval_scalar(double y, double g, double a, double b, uint16_t* out_lo, uint16_t* out_hi) {
@@ -4327,33 +4329,28 @@ void invert_profile_cfa_cpp(const uint16_t* orig, int w, int h, float shift_f32,
             ContigCtx ctx = make_contig_ctx(static_cast<size_t>(lo) * w, swh, shift_f32, sin_id);
             contig_fill(ctx, &fd);
         }
-        std::vector<float> ff32(swh * 3);
-        for (size_t k = 0; k < swh * 3; ++k) ff32[k] = static_cast<float>(fd[k]);
-
-        // Pass 1
-        std::vector<float> obs(swh), rgb1, gtmp1;
-        for (size_t i = 0; i < swh; ++i) obs[i] = static_cast<float>(orig[static_cast<size_t>(lo) * w + i]);
+        // Keep the firmware's float rounding without a second full noise strip.
+        auto field = [&](size_t k) { return static_cast<float>(fd[k]); };
+        std::vector<float> rgb1, gtmp1;
         camera_rgb_cfa_gen_t<uint16_t>(orig, h, w, lo, hi, cfa, &rgb1, &gtmp1);
         std::vector<float> current(swh);
         for (size_t i = 0; i < swh; ++i) {
-            float d0 = mulf(std::sqrt(addf(mulf(rgb1[i * 3], pa_f[0]), pb_f[0])), ff32[i * 3]);
-            float d1 = mulf(std::sqrt(addf(mulf(rgb1[i * 3 + 1], pa_f[1]), pb_f[1])), ff32[i * 3 + 1]);
-            float d2 = mulf(std::sqrt(addf(mulf(rgb1[i * 3 + 2], pa_f[2]), pb_f[2])), ff32[i * 3 + 2]);
+            float d0 = mulf(std::sqrt(addf(mulf(rgb1[i * 3], pa_f[0]), pb_f[0])), field(i * 3 + 0));
+            float d1 = mulf(std::sqrt(addf(mulf(rgb1[i * 3 + 1], pa_f[1]), pb_f[1])), field(i * 3 + 1));
+            float d2 = mulf(std::sqrt(addf(mulf(rgb1[i * 3 + 2], pa_f[2]), pb_f[2])), field(i * 3 + 2));
             float delta = addf(addf(d0, d1), d2);
-            current[i] = clipf(subf(obs[i], delta), 0.0f, 65535.0f);
+            current[i] = clipf(subf(static_cast<float>(orig[static_cast<size_t>(lo) * w + i]), delta), 0.0f, 65535.0f);
         }
 
         // Pass 2 (current is float32 — never quantize to uint16 before _camera_rgb_cfa)
-        std::vector<float> rgb2f, gtmp2;
-        camera_rgb_cfa_gen_t<float>(current.data(), srows, w, 0, srows, cfa, &rgb2f, &gtmp2);
-        std::vector<double> rgbd(swh * 3);
-        for (size_t i = 0; i < swh; ++i) {
-            for (int c = 0; c < 3; ++c) {
-                double v = static_cast<double>(rgb2f[i * 3 + c]) * pa_d[c] + pb_d[c];
-                if (v < 0.0) v = 0.0;
-                rgbd[i * 3 + c] = std::sqrt(v) * static_cast<double>(ff32[i * 3 + c]);
-            }
-        }
+        // Pass 1 RGB and its green buffer are dead here, reuse the allocation.
+        camera_rgb_cfa_gen_t<float>(current.data(), srows, w, 0, srows, cfa, &rgb1, &gtmp1);
+        auto other_delta = [&](size_t si, int c) {
+            const size_t p = si * 3 + c;
+            double v = static_cast<double>(rgb1[p]) * pa_d[c] + pb_d[c];
+            if (v < 0.0) v = 0.0;
+            return std::sqrt(v) * static_cast<double>(field(p));
+        };
 
         int local_begin = y - lo, local_end = end - lo;
         for (int r = local_begin; r < local_end; ++r) {
@@ -4366,9 +4363,9 @@ void invert_profile_cfa_cpp(const uint16_t* orig, int w, int h, float shift_f32,
                 int c0 = (ch == 'R') ? 0 : (ch == 'G' ? 1 : 2);
                 int o1 = 0, o2 = 0, on = 0;
                 for (int j = 0; j < 3; ++j) if (j != c0) { if (on == 0) o1 = j; else o2 = j; ++on; }
-                double d_other = rgbd[si * 3 + o1] + rgbd[si * 3 + o2];
-                double y_eff = static_cast<double>(obs[si]) - d_other;
-                double g0 = static_cast<double>(ff32[si * 3 + c0]);
+                double d_other = other_delta(si, o1) + other_delta(si, o2);
+                double y_eff = static_cast<double>(orig[gi]) - d_other;
+                double g0 = static_cast<double>(field(si * 3 + c0));
                 double a0 = pa_d[c0], b0 = pb_d[c0];
                 double outv = solve_own_quad_scalar(y_eff, g0, a0, b0, static_cast<double>(current[si]));
                 if (has_zero && orig[gi] == 0) {
