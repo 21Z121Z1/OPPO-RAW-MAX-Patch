@@ -70,7 +70,9 @@ object DngPipeline {
         var restoreSha: String? = null
         var outputBytes = 0L
         var outputPath: String? = null
+        var outputUri: String? = null
         var outFileToCleanup: File? = null
+        var publishedToGallery = false
         var succeeded = false
 
         try {
@@ -487,14 +489,11 @@ object DngPipeline {
             val effortLabel = if (task.config.effort <= 1) "快速档位" else "优先减小体积"
             reporter.onProgress("无损压缩 RAW", 54, 0f, effortLabel)
 
-            val outDir = repo.outputDirectory()
             val baseName = task.input.displayName.substringBeforeLast('.', task.input.displayName).ifBlank { "RAW" }
-            var outFile = File(outDir, "${baseName}_${task.config.modeTag()}.dng")
-            var suffix = 1
-            while (outFile.exists()) {
-                outFile = File(outDir, "${baseName}_${task.config.modeTag()}_$suffix.dng")
-                suffix++
-            }
+            val desiredOutputName = "${baseName}_${task.config.modeTag()}.dng"
+            val tempOutFile = File(context.cacheDir, "out_${task.id}.dng")
+            if (tempOutFile.exists()) tempOutFile.delete()
+            var outFile = tempOutFile
 
             val writeStart = System.currentTimeMillis()
             val rawInIfd0 = ifd0Image == null
@@ -582,17 +581,45 @@ object DngPipeline {
             }
 
             outputBytes = outFile.length()
-            outputPath = outFile.absolutePath
+
+            // Publish verified DNG into shared DCIM/Camera via MediaStore so it appears in system Gallery
+            // and is accounted as user photos rather than app-private data.
+            reporter.onProgress("保存至相册", 95, 50f, "DCIM/Camera")
+            val published = try {
+                OutputStorage.publishDngToDcimCamera(context, outFile, desiredOutputName)
+            } catch (e: Exception) {
+                notes.add(PipelineNote("写入 DCIM/Camera 失败（${e.message}），已回退保存至应用目录", true))
+                null
+            }
+            if (published != null) {
+                publishedToGallery = true
+                outputPath = published.outputPath
+                outputUri = published.outputUri
+                report.appendLine("已保存至相册: ${published.locationLabel} (${published.outputPath})")
+            } else {
+                val fallbackDir = repo.outputDirectory()
+                var fallbackFile = File(fallbackDir, desiredOutputName)
+                var suffix = 1
+                while (fallbackFile.exists()) {
+                    fallbackFile = File(fallbackDir, "${baseName}_${task.config.modeTag()}_$suffix.dng")
+                    suffix++
+                }
+                if (!outFile.renameTo(fallbackFile)) {
+                    outFile.copyTo(fallbackFile, overwrite = true)
+                    outFile.delete()
+                }
+                outFile = fallbackFile
+                outFileToCleanup = fallbackFile
+                outputPath = fallbackFile.absolutePath
+                outputUri = null
+                report.appendLine("已保存至应用目录: ${fallbackFile.absolutePath}")
+            }
+
             val totalSec = (System.currentTimeMillis() - t0) / 1000.0
             val savedPct = if (inFileSize > 0) (1.0 - outputBytes.toDouble() / inFileSize.toDouble()) * 100.0 else 0.0
             val summaryLine = "完成: ${fmtBytes(inFileSize.toLong())} → ${fmtBytes(outputBytes.toLong())} (${String.format(Locale.US, "%+.1f", -savedPct)}% 体积变化，节省 ${String.format(Locale.US, "%.1f", savedPct)}%)，总耗时 ${String.format(Locale.US, "%.1f", totalSec)} s"
             report.appendLine(summaryLine)
             for (n in notes) report.appendLine((if (n.isWarning) "⚠ " else "• ") + n.text)
-
-            // Save report sidecar txt next to DNG for easy sharing/inspection
-            try {
-                File(outDir, outFile.nameWithoutExtension + ".report.txt").writeText(report.toString(), Charsets.UTF_8)
-            } catch (_: Exception) { }
 
             succeeded = true
             return task.copy(
@@ -602,6 +629,7 @@ object DngPipeline {
                 phasePercent = 1f,
                 speedText = "",
                 outputPath = outputPath,
+                outputUri = outputUri,
                 outputBytes = outputBytes,
                 originalBytes = inFileSize,
                 restoreDone = restoreDone,
@@ -613,7 +641,7 @@ object DngPipeline {
                 finishedAt = System.currentTimeMillis(),
             )
         } finally {
-            if (!succeeded) {
+            if (!succeeded || publishedToGallery) {
                 try { outFileToCleanup?.delete() } catch (_: Exception) { }
             }
             try { stagingFile.delete() } catch (_: Exception) { }

@@ -68,6 +68,7 @@ data class TaskItem(
     val error: String? = null,
     val errorCode: Int? = null,
     val outputPath: String? = null,
+    val outputUri: String? = null,
     val originalBytes: Long = input.sizeBytes,
     val outputBytes: Long = 0,
     val restoreDone: Boolean = false,

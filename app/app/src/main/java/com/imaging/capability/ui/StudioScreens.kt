@@ -1876,11 +1876,13 @@ private fun ResultsScreen(
     val context = LocalContext.current
     val colors = LocalCouiColors.current
     val candidates = remember(tasks) {
-        tasks.filter { it.status == TaskItem.Status.DONE && !it.outputPath.isNullOrBlank() }
+        tasks.filter { it.status == TaskItem.Status.DONE && (!it.outputPath.isNullOrBlank() || !it.outputUri.isNullOrBlank()) }
     }
     val missing by produceState<Set<String>>(emptySet(), candidates) {
         value = withContext(Dispatchers.IO) {
-            candidates.filterNot { File(it.outputPath!!).isFile }.mapTo(mutableSetOf()) { it.id }
+            candidates.filterNot {
+                com.imaging.capability.engine.OutputStorage.exists(context, it.outputPath, it.outputUri)
+            }.mapTo(mutableSetOf()) { it.id }
         }
     }
     val doneTasks = remember(candidates, missing) { candidates.filterNot { it.id in missing } }
@@ -2034,6 +2036,7 @@ private fun parseResultMetrics(dt: TaskItem): List<ResultMetricRow> {
         else -> "保留原始像素"
     }
     rows.add(ResultMetricRow("噪点处理", noiseVal))
+    rows.add(ResultMetricRow("存储位置", com.imaging.capability.engine.OutputStorage.locationSummary(dt.outputPath, dt.outputUri)))
     val elapsedSec = Regex("""总耗时\s+([\d.]+)\s*s""").find(report)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
         ?: if (dt.startedAt != null && dt.finishedAt != null && dt.finishedAt > dt.startedAt) {
             (dt.finishedAt - dt.startedAt) / 1000.0
@@ -2238,14 +2241,19 @@ private fun ResultFileRow(
 }
 
 private fun shareOutput(context: Context, t: TaskItem) {
-    val path = t.outputPath ?: return
-    val file = File(path)
-    if (!file.exists()) {
+    val path = t.outputPath
+    val uriStr = t.outputUri
+    if (!com.imaging.capability.engine.OutputStorage.exists(context, path, uriStr)) {
         Toast.makeText(context, "找不到输出文件，请重新转换", Toast.LENGTH_SHORT).show()
         return
     }
     try {
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val uri = when {
+            !uriStr.isNullOrBlank() -> Uri.parse(uriStr)
+            !path.isNullOrBlank() && path.startsWith("content://") -> Uri.parse(path)
+            !path.isNullOrBlank() -> FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", File(path))
+            else -> return
+        }
         val send = Intent(Intent.ACTION_SEND).apply {
             type = "image/x-adobe-dng"
             putExtra(Intent.EXTRA_STREAM, uri)

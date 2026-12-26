@@ -11,7 +11,7 @@
 
 - **RAW → FP16 无损 JPEG XL DNG**：默认采用自研 v7-fast 原生 FP16 数学无损 JPEG XL 编码器写入 DNG 1.7.1（`Compression=52546`, `SampleFormat=3`, `WhiteLevel=1`），在保持极低额外耗时的同时保留暗部亚整数精度，并保留 Adobe NewRawImageDigest。
 - **跨机型自动可逆去噪**：自动识别噪声场（Adreno 840 / Mali / IEEE32）并拟合跨机型 RGB 噪声参数，写入两阶段紧凑恢复载荷 `RMAXFP16`（`DNGPrivateData` tag 50740），支持对整数与 FP16 JPEG XL DNG 执行 `--restore` 语义逐 bit 还原原始 Bayer 并校验 SHA-256。
-- **内嵌预览**：默认「保持原始 JPEG」（原样保留内嵌 JPEG 与 Ultra HDR 信息），同时可选「无损 JPEG XL 预览 / 移除预览」；选择无损 JPEG XL 预览时兼容的 JPEG 走 JPEG Lossless Transcoding（可字节级还原原始 JPEG），特殊变体回退像素级无损 JPEG XL。
+- **内嵌预览与相册输出**：默认「保持原始 JPEG」（原样保留内嵌 JPEG 与 Ultra HDR 信息），处理完成的 DNG 默认通过 MediaStore 原子保存至 **`DCIM/Camera/`**（归类为系统相册照片，不占用应用数据）；同时可选「无损 JPEG XL 预览 / 移除预览」。
 - **队列与通知**：前台服务（`mediaProcessing`）批量处理，支持实时进度通知 / Android Live Updates（API 36+，旧系统使用标准进度通知）。
 - **首次启动权限**：首次启动自动请求全部照片图库权限（Android 13+ 为 `READ_MEDIA_IMAGES`，Android 11–12 为 `READ_EXTERNAL_STORAGE`），用于应用内相册浏览与多选；仅首次启动请求一次，拒绝后仍可使用系统 Photo Picker / SAF 导入。
 - **ColorOS 17 视觉**：磨砂材质、陀螺仪轮廓高光、连续化预测性返回模糊、共享元素式变形容器与相册多选；非 ColorOS 设备有 Compose 近似回退。
@@ -92,7 +92,7 @@ app/
 ./gradlew :app:connectedDebugAndroidTest         # 连接真机/模拟器后运行
 ```
 
-JVM 单测共 99 项（15 个测试类），发布验证时全部通过。`./gradlew :app:lintDebug` 仍会报告历史遗留的 RenderEffect API 级别 / Compose lint 错误，未纳入构建门禁。
+JVM 单测共 100 项（15 个测试类），发布验证时全部通过。`./gradlew :app:lintDebug` 仍会报告历史遗留的 RenderEffect API 级别 / Compose lint 错误，未纳入构建门禁。
 
 `app/src/androidTest` 中的用例面向 ColorOS 17 真机，部分依赖应用私有目录下的真实 DNG 夹具（`files/test_inputs/IMG20261218224215.dng` 等，**未随仓库分发**）、完整照片权限与固定屏幕分辨率/坐标；在 AOSP 模拟器或其他设备上可能失败或跳过，不属于本仓库的 CI 门禁。
 

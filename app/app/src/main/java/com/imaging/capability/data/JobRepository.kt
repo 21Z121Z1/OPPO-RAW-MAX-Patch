@@ -238,7 +238,7 @@ class JobRepository(private val context: Context) {
         synchronized(lock) {
             if (task.isTerminal) {
                 _tasks.value = _tasks.value.filterNot { it.id == task.id }
-                task.outputPath?.let { File(it).delete() }
+                com.imaging.capability.engine.OutputStorage.delete(context, task.outputPath, task.outputUri)
                 persistHistory()
             }
         }
@@ -357,6 +357,7 @@ class JobRepository(private val context: Context) {
         put("pc", t.overallPercent)
         put("ob", t.outputBytes)
         put("op", t.outputPath ?: JSONObject.NULL)
+        put("ou", t.outputUri ?: JSONObject.NULL)
         put("rd", t.restoreDone)
         put("rs", t.restoreSha256 ?: JSONObject.NULL)
         put("pm", t.previewModeUsed ?: JSONObject.NULL)
@@ -391,6 +392,7 @@ class JobRepository(private val context: Context) {
             overallPercent = o.optInt("pc", 100),
             error = if (o.isNull("er")) null else o.optString("er"),
             outputPath = if (o.isNull("op")) null else o.optString("op"),
+            outputUri = if (o.isNull("ou")) null else o.optString("ou"),
             outputBytes = o.optLong("ob", 0),
             restoreDone = o.optBoolean("rd", false),
             restoreSha256 = if (o.isNull("rs")) null else o.optString("rs"),

@@ -66,6 +66,7 @@ class MainActivity : ComponentActivity() {
         com.imaging.capability.ui.components.ShellProgressBridge.scheduleOnAttached(this)
 
         pendingExportSourcePath = savedInstanceState?.getString("export_path")
+        pendingExportSourceUri = savedInstanceState?.getString("export_uri")
         if (savedInstanceState == null) {
             handleViewOrSendIntent(intent)
             requestFullPhotoAccessOnFirstLaunch()
@@ -107,14 +108,17 @@ class MainActivity : ComponentActivity() {
                 ActivityResultContracts.CreateDocument("image/x-adobe-dng"),
             ) { targetUri: Uri? ->
                 val srcPath = pendingExportSourcePath
+                val srcUri = pendingExportSourceUri
                 pendingExportSourcePath = null
-                if (targetUri != null && srcPath != null) {
+                pendingExportSourceUri = null
+                if (targetUri != null && (srcPath != null || srcUri != null)) {
                     appScope.launch {
                         val ok = withContext(Dispatchers.IO) {
                             runCatching {
-                                val src = File(srcPath)
+                                val input = com.imaging.capability.engine.OutputStorage.openInputStream(this@MainActivity, srcPath, srcUri)
+                                    ?: throw java.io.IOException("无法读取源文件")
                                 contentResolver.openOutputStream(targetUri, "w")?.use { out ->
-                                    src.inputStream().use { it.copyTo(out, 512 * 1024) }
+                                    input.use { it.copyTo(out, 512 * 1024) }
                                     out.flush()
                                 } ?: throw java.io.IOException("无法写入目标位置")
                                 true
@@ -159,9 +163,11 @@ class MainActivity : ComponentActivity() {
                 },
                 onExportDocument = { task ->
                     val p = task.outputPath
-                    if (p != null) {
+                    val u = task.outputUri
+                    if (p != null || u != null) {
                         pendingExportSourcePath = p
-                        val name = File(p).name
+                        pendingExportSourceUri = u
+                        val name = com.imaging.capability.engine.OutputStorage.displayName(p, task.input.displayName)
                         exportLauncher.launch(name)
                     }
                 },
@@ -194,6 +200,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("export_path", pendingExportSourcePath)
+        outState.putString("export_uri", pendingExportSourceUri)
         super.onSaveInstanceState(outState)
     }
 
@@ -211,6 +218,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private var pendingExportSourcePath: String? = null
+    private var pendingExportSourceUri: String? = null
 
     override fun onResume() {
         super.onResume()

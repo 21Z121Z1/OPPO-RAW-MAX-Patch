@@ -37,4 +37,35 @@ class ResultCopyTest {
         assertEquals("jxl", base.copy(previewMode = com.imaging.capability.data.PreviewMode.JXL_LOSSLESS).modeTag())
         assertEquals("restored_keep", base.copy(enableRestore = true).modeTag())
     }
+
+    @Test fun outputStorageSummarizesDcimCameraAndFallbackPaths() {
+        assertEquals(
+            "DCIM/Camera",
+            com.imaging.capability.engine.OutputStorage.locationSummary(
+                "/storage/emulated/0/DCIM/Camera/IMG20261226_keep.dng",
+                "content://media/external/images/media/42",
+            ),
+        )
+        assertEquals(
+            "DCIM/Camera",
+            com.imaging.capability.engine.OutputStorage.locationSummary(
+                null,
+                "content://media/external/images/media/42",
+            ),
+        )
+        assertEquals(
+            "应用目录",
+            com.imaging.capability.engine.OutputStorage.locationSummary(
+                "/storage/emulated/0/Android/data/com.imaging.capability/files/RawJxl/IMG_keep.dng",
+                null,
+            ),
+        )
+        assertEquals(
+            "IMG20261226_keep.dng",
+            com.imaging.capability.engine.OutputStorage.displayName(
+                "/storage/emulated/0/DCIM/Camera/IMG20261226_keep.dng",
+                "IMG20261226.dng",
+            ),
+        )
+    }
 }
