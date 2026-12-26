@@ -59,7 +59,10 @@ class JobRepository(private val context: Context) {
 
     fun setConfig(newConfig: ProcessConfig) {
         _config.value = newConfig
-        prefs.edit().putString("process_config", configToJson(newConfig).toString()).apply()
+        prefs.edit()
+            .putString("process_config", configToJson(newConfig).toString())
+            .putInt("config_schema_ver", CONFIG_SCHEMA_VERSION)
+            .apply()
     }
 
     fun updateConfig(transform: (ProcessConfig) -> ProcessConfig) = setConfig(transform(_config.value))
@@ -288,11 +291,15 @@ class JobRepository(private val context: Context) {
     private fun restorePersistedState() {
         try {
             val cfgStr = prefs.getString("process_config", null)
+            val storedSchema = prefs.getInt("config_schema_ver", 1)
             if (cfgStr != null) {
                 val o = JSONObject(cfgStr)
-                _config.value = ProcessConfig(
+                val loaded = ProcessConfig(
                     enableRestore = o.optBoolean("restore", false),
-                    previewMode = PreviewMode.fromNameOrDefault(o.optString("pm", PreviewMode.KEEP_ORIGINAL.name)),
+                    previewMode = migratePersistedPreviewMode(
+                        o.optString("pm", PreviewMode.KEEP_ORIGINAL.name),
+                        storedSchema,
+                    ),
                     encodeGainMapToJxl = o.optBoolean("gmjxl", true),
                     keepPrivateData = o.optBoolean("kpriv", true),
                     effort = o.optInt("effort", 1).coerceIn(1, 2),
@@ -300,6 +307,15 @@ class JobRepository(private val context: Context) {
                     enableLiveActivity = o.optBoolean("la", true),
                     skipIfMissingPayload = o.optBoolean("skipp", false),
                 )
+                _config.value = loaded
+                if (storedSchema < CONFIG_SCHEMA_VERSION) {
+                    prefs.edit()
+                        .putString("process_config", configToJson(loaded).toString())
+                        .putInt("config_schema_ver", CONFIG_SCHEMA_VERSION)
+                        .apply()
+                }
+            } else if (storedSchema < CONFIG_SCHEMA_VERSION) {
+                prefs.edit().putInt("config_schema_ver", CONFIG_SCHEMA_VERSION).apply()
             }
             val inStr = prefs.getString("inputs_json", null)
             if (inStr != null) {
@@ -403,6 +419,18 @@ class JobRepository(private val context: Context) {
             createdAt = o.optLong("ca", System.currentTimeMillis()),
             finishedAt = if (o.isNull("fi")) null else o.optLong("fi", 0),
         )
+    }
+
+    companion object {
+        internal const val CONFIG_SCHEMA_VERSION = 2
+
+        internal fun migratePersistedPreviewMode(storedModeName: String?, storedSchemaVersion: Int): PreviewMode {
+            val parsed = PreviewMode.fromNameOrDefault(storedModeName)
+            if (storedSchemaVersion < CONFIG_SCHEMA_VERSION && parsed == PreviewMode.JXL_LOSSLESS) {
+                return PreviewMode.KEEP_ORIGINAL
+            }
+            return parsed
+        }
     }
 }
 

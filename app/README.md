@@ -92,7 +92,7 @@ app/
 ./gradlew :app:connectedDebugAndroidTest         # 连接真机/模拟器后运行
 ```
 
-JVM 单测共 100 项（15 个测试类），发布验证时全部通过。`./gradlew :app:lintDebug` 仍会报告历史遗留的 RenderEffect API 级别 / Compose lint 错误，未纳入构建门禁。
+JVM 单测共 101 项（15 个测试类），发布验证时全部通过。`./gradlew :app:lintDebug` 仍会报告历史遗留的 RenderEffect API 级别 / Compose lint 错误，未纳入构建门禁。
 
 `app/src/androidTest` 中的用例面向 ColorOS 17 真机，部分依赖应用私有目录下的真实 DNG 夹具（`files/test_inputs/IMG20261218224215.dng` 等，**未随仓库分发**）、完整照片权限与固定屏幕分辨率/坐标；在 AOSP 模拟器或其他设备上可能失败或跳过，不属于本仓库的 CI 门禁。
 

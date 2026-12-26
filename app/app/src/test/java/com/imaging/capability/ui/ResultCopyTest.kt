@@ -68,4 +68,19 @@ class ResultCopyTest {
             ),
         )
     }
+
+    @Test fun persistedPreviewModeMigratesLegacyDefaultOnceOnUpgrade() {
+        assertEquals(
+            com.imaging.capability.data.PreviewMode.KEEP_ORIGINAL,
+            com.imaging.capability.data.JobRepository.migratePersistedPreviewMode("JXL_LOSSLESS", 1),
+        )
+        assertEquals(
+            com.imaging.capability.data.PreviewMode.REMOVE,
+            com.imaging.capability.data.JobRepository.migratePersistedPreviewMode("REMOVE", 1),
+        )
+        assertEquals(
+            com.imaging.capability.data.PreviewMode.JXL_LOSSLESS,
+            com.imaging.capability.data.JobRepository.migratePersistedPreviewMode("JXL_LOSSLESS", 2),
+        )
+    }
 }
