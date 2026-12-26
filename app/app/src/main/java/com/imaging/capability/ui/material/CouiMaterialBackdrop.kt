@@ -1683,6 +1683,9 @@ internal fun CouiLocalGlassLayer(
     dark: Boolean,
     applySourceScale: Boolean = false,
     sourceSolidColor: Color? = null,
+    originTopFlat: Boolean = false,
+    originBottomFlat: Boolean = false,
+    seamDividerColor: Color? = null,
     sourceLandingAlphaProvider: (() -> Float)? = null,
     backdropScaleProvider: (() -> Float)? = null,
     backdropBlurProgressProvider: (() -> Float)? = null,
@@ -1788,7 +1791,9 @@ internal fun CouiLocalGlassLayer(
         // skip the GPU backdrop blur pass while keeping the bottom drop shadow active above!
         if (f.open >= skipGlassBlurAbove) return@Canvas
 
-        buildSmoothRoundRectPath(cardPath, left, top, right, bottom, cr)
+        val topCr = com.imaging.capability.ui.components.GroupedCardMorph.activeTopCornerPx(cr, f.open, originTopFlat)
+        val botCr = com.imaging.capability.ui.components.GroupedCardMorph.activeBottomCornerPx(cr, f.open, originBottomFlat)
+        buildSmoothRoundRectPath(cardPath, left, top, right, bottom, topCr, topCr, botCr, botCr)
 
         // 2. Local cropped COUI 17 material glass sampled strictly from the cached backdrop layer.
         //    Synchronizes both centered background scale (opticalDepthScale) AND blur radius with
@@ -1881,24 +1886,68 @@ internal fun CouiLocalGlassLayer(
         if (!drawRim) return@Canvas
         // Subscribe to gyro specular ticks strictly inside Draw phase (0 recompositions, 0 idle draws).
         LiquidGlassGyroLight.composeFrameTick.intValue
-        val openRimFade = if (fadeRimWithOpen) smoothStep(0.06f, 0.38f, f.open) else 1f
+        val openRimFade = if (fadeRimWithOpen) {
+            val rimStart = if (originTopFlat || originBottomFlat) 0.14f else 0.06f
+            smoothStep(rimStart, 0.44f, f.open)
+        } else 1f
         val rimAlpha = surfAlpha * fullFade * openRimFade
-        if (rimAlpha <= 0.004f) return@Canvas
-        drawCouiOpticalRim(
-            rimDrawer = rimDrawer,
-            rimPath = rimPath,
-            spec = spec,
-            rimTop = rimTop,
-            rimMid = rimMid,
-            rimBot = rimBot,
-            left = left,
-            top = top,
-            right = right,
-            bottom = bottom,
-            cr = cr,
-            rimAlpha = rimAlpha,
-            density = density,
-        )
+        if (rimAlpha > 0.004f) {
+            drawCouiOpticalRim(
+                rimDrawer = rimDrawer,
+                rimPath = rimPath,
+                spec = spec,
+                rimTop = rimTop,
+                rimMid = rimMid,
+                rimBot = rimBot,
+                left = left,
+                top = top,
+                right = right,
+                bottom = bottom,
+                cr = cr,
+                rimAlpha = rimAlpha,
+                density = density,
+            )
+        }
+
+        // 4.5 Seamless Rim <-> GalleryDivider hairline handoff on flat grouped-card docking edges:
+        // as the floating card settles into its list slot (open: 0.44 -> 0), the top/bottom optical
+        // rim condenses in color, thickness (1.0 dp -> 0.5 dp), and horizontal inset (shoulder -> 18 dp)
+        // directly into the exact resting hairline divider between adjacent list cards (and vice-versa on open).
+        if (seamDividerColor != null && (originTopFlat || originBottomFlat)) {
+            val seamT = com.imaging.capability.ui.components.GroupedCardMorph.rimToDividerSeamProgress(f.open)
+            if (seamT > 0.004f) {
+                val strokePx = (com.imaging.capability.ui.components.GroupedCardMorph.seamStrokeDp(f.open) * density).coerceAtLeast(1f)
+                val seamAlpha = surfAlpha * fullFade * smoothStep(0f, 0.35f, seamT)
+                if (originTopFlat) {
+                    val inset = com.imaging.capability.ui.components.GroupedCardMorph.seamInsetPx(topCr, density, f.open)
+                    val x0 = (left + inset).coerceAtMost(f.cx)
+                    val x1 = (right - inset).coerceAtLeast(f.cx)
+                    if (x1 > x0 + 1f) {
+                        val c = androidx.compose.ui.graphics.lerp(rimTop, seamDividerColor, seamT)
+                        drawLine(
+                            color = c.copy(alpha = c.alpha * seamAlpha),
+                            start = Offset(x0, top + strokePx * 0.5f),
+                            end = Offset(x1, top + strokePx * 0.5f),
+                            strokeWidth = strokePx,
+                        )
+                    }
+                }
+                if (originBottomFlat) {
+                    val inset = com.imaging.capability.ui.components.GroupedCardMorph.seamInsetPx(botCr, density, f.open)
+                    val x0 = (left + inset).coerceAtMost(f.cx)
+                    val x1 = (right - inset).coerceAtLeast(f.cx)
+                    if (x1 > x0 + 1f) {
+                        val c = androidx.compose.ui.graphics.lerp(rimBot, seamDividerColor, seamT)
+                        drawLine(
+                            color = c.copy(alpha = c.alpha * seamAlpha),
+                            start = Offset(x0, bottom - strokePx * 0.5f),
+                            end = Offset(x1, bottom - strokePx * 0.5f),
+                            strokeWidth = strokePx,
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

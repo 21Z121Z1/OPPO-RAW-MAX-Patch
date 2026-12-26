@@ -139,9 +139,11 @@ class JobRepository(private val context: Context) {
                 try {
                     val info = RawJxl.inspectFd(rawFd)
                     hasPriv = info.hasPrivateData
+                    val ifd0Tags = try { RawJxl.collectTagsFd(rawFd).ifd0 } catch (_: Throwable) { null }
                     val previews = try { RawJxl.extractPreviewsFd(rawFd) } catch (_: Throwable) { emptyArray<RawJxl.OwnedPreview>() }
                     val pv = previews.firstOrNull { it.sourceKind == 0 && it.compression == 7 } ?: previews.firstOrNull()
                     if (pv != null && pv.bytes.isNotEmpty()) {
+                        val orient = com.imaging.capability.engine.DngPipeline.resolvePreviewOrientation(ifd0Tags, pv.bytes)
                         val maxDec = minOf(pv.bytes.size, 16 * 1024 * 1024)
                         val opts = BitmapFactory.Options().apply {
                             inJustDecodeBounds = false
@@ -150,11 +152,13 @@ class JobRepository(private val context: Context) {
                         }
                         val bmp = try { BitmapFactory.decodeByteArray(pv.bytes, 0, maxDec, opts) } catch (_: Throwable) { null }
                         if (bmp != null) {
-                            val tf = File(thumbDirectory(), input.uriString.hashCode().toString() + "_" + bmp.width + ".jpg")
+                            val upright = com.imaging.capability.engine.DngPipeline.applyExifOrientation(bmp, orient)
+                            val tf = File(thumbDirectory(), "in_v2_" + input.uriString.hashCode().toString() + "_" + upright.width + ".jpg")
                             try {
-                                java.io.FileOutputStream(tf).use { bmp.compress(Bitmap.CompressFormat.JPEG, 88, it) }
+                                java.io.FileOutputStream(tf).use { upright.compress(Bitmap.CompressFormat.JPEG, 88, it) }
                                 thumbPath = tf.absolutePath
                             } catch (_: Exception) { }
+                            if (upright !== bmp) upright.recycle()
                             bmp.recycle()
                         }
                         hasHdr = try {

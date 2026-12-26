@@ -331,7 +331,8 @@ object DngPipeline {
                         ph = bmp.height
 
                         // Build lightweight result preview JPEG from decoded pixels for in-app viewing (since system gallery can't decode JPEG XL preview)
-                        thumbOutPath = savePreviewThumb(bmp, context, task.id) ?: thumbOutPath
+                        val thumbOrient = resolvePreviewOrientation(baseIfd0Tags, pBytes)
+                        thumbOutPath = savePreviewThumb(bmp, context, task.id, thumbOrient) ?: thumbOutPath
                         bmp.recycle()
 
                         ifd0Image = RawJxl.ImageBlob(
@@ -452,9 +453,11 @@ object DngPipeline {
                         report.appendLine(previewSummary)
                         report.appendLine(hdrSummary)
                         // Also make a displayable preview thumb from primary JPEG for in-app browsing
-                        val tb = decodeSampled(pBytesOrNull(s, pv.bytes), 2)
+                        val pThumbBytes = pBytesOrNull(s, pv.bytes)
+                        val thumbOrient = resolvePreviewOrientation(baseIfd0Tags, pThumbBytes)
+                        val tb = decodeSampled(pThumbBytes, 2)
                         if (tb != null) {
-                            thumbOutPath = savePreviewThumb(tb, context, task.id) ?: thumbOutPath
+                            thumbOutPath = savePreviewThumb(tb, context, task.id, thumbOrient) ?: thumbOutPath
                             tb.recycle()
                         }
                     } else {
@@ -914,9 +917,10 @@ object DngPipeline {
 
         // Fast subsampled thumbnail for in-app result card (no full 50 MP Bitmap allocation).
         var thumbPath: String? = null
+        val thumbOrient = resolvePreviewOrientation(baseIfd0Tags, pBytes)
         val tb = decodeSampled(pBytes, 2)
         if (tb != null) {
-            try { thumbPath = savePreviewThumb(tb, context, taskId) } finally { tb.recycle() }
+            try { thumbPath = savePreviewThumb(tb, context, taskId, thumbOrient) } finally { tb.recycle() }
         }
 
         val pSavedPct = (1.0 - pJxl.size.toDouble() / pBytes.size.toDouble()) * 100.0
@@ -1042,7 +1046,49 @@ object DngPipeline {
         } catch (_: Throwable) { null }
     }
 
-    private fun savePreviewThumb(bmp: Bitmap, context: Context, id: String): String? {
+    /** Maps EXIF/TIFF Orientation (1..8) to (clockwiseRotationDegrees, postFlipHorizontal). */
+    internal fun exifOrientationTransform(orientation: Int): Pair<Float, Boolean> = when (orientation) {
+        2 -> 0f to true
+        3 -> 180f to false
+        4 -> 180f to true
+        5 -> 90f to true
+        6 -> 90f to false
+        7 -> 270f to true
+        8 -> 270f to false
+        else -> 0f to false
+    }
+
+    internal fun applyExifOrientation(bmp: Bitmap, orientation: Int): Bitmap {
+        val (deg, flipX) = exifOrientationTransform(orientation)
+        if (deg == 0f && !flipX) return bmp
+        val m = android.graphics.Matrix().apply {
+            if (deg != 0f) postRotate(deg)
+            if (flipX) postScale(-1f, 1f)
+        }
+        return try {
+            Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        } catch (_: Throwable) {
+            bmp
+        }
+    }
+
+    internal fun resolvePreviewOrientation(ifd0Tags: Array<RawJxl.Tag>?, jpegBytes: ByteArray?): Int {
+        val tiffOrient = ifd0Tags?.firstOrNull { it.tag == 274 }?.let { tagFirstInt(it) } ?: 0
+        if (tiffOrient in 2..8) return tiffOrient
+        if (jpegBytes != null && jpegBytes.size >= 4) {
+            val jpegOrient = runCatching {
+                androidx.exifinterface.media.ExifInterface(java.io.ByteArrayInputStream(jpegBytes))
+                    .getAttributeInt(
+                        androidx.exifinterface.media.ExifInterface.TAG_ORIENTATION,
+                        androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL,
+                    )
+            }.getOrDefault(1)
+            if (jpegOrient in 2..8) return jpegOrient
+        }
+        return if (tiffOrient in 1..8) tiffOrient else 1
+    }
+
+    private fun savePreviewThumb(bmp: Bitmap, context: Context, id: String, orientation: Int = 1): String? {
         return try {
             // Downscale to max 1920 px for crisp yet lightweight in-app result preview
             val maxDim = maxOf(bmp.width, bmp.height)
@@ -1052,10 +1098,12 @@ object DngPipeline {
                 val sh = (bmp.height * scale).toInt().coerceAtLeast(1)
                 Bitmap.createScaledBitmap(bmp, sw, sh, true)
             } else bmp
-            val f = File(context.filesDir, "thumbs/res_$id.jpg")
+            val upright = applyExifOrientation(scaled, orientation)
+            if (scaled !== bmp && upright !== scaled) scaled.recycle()
+            val f = File(context.filesDir, "thumbs/res_v2_$id.jpg")
             f.parentFile?.mkdirs()
-            FileOutputStream(f).use { scaled.compress(Bitmap.CompressFormat.JPEG, 90, it) }
-            if (scaled !== bmp) scaled.recycle()
+            FileOutputStream(f).use { upright.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+            if (upright !== bmp) upright.recycle()
             f.absolutePath
         } catch (_: Throwable) { null }
     }

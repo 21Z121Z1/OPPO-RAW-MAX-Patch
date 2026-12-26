@@ -283,6 +283,8 @@ fun StudioRoot(
         originRect: Rect?,
         originRectProvider: (() -> Rect?)? = null,
         originCornerDp: Float? = null,
+        originTopFlat: Boolean = false,
+        originBottomFlat: Boolean = false,
         originCardColor: Color? = null,
         placement: DialogPlacement = DialogPlacement.CENTER,
         cornerRadiusDp: Float = 38f,
@@ -299,6 +301,8 @@ fun StudioRoot(
             originRect = originRect?.let { Rect(it) },
             originRectProvider = originRectProvider,
             originCornerDp = originCornerDp,
+            originTopFlat = originTopFlat,
+            originBottomFlat = originBottomFlat,
             originCardColor = originCardColor,
             placement = placement,
             cornerRadiusDp = cornerRadiusDp,
@@ -665,12 +669,15 @@ fun StudioRoot(
                     listState = resultList,
                     detailId = resultDetailId,
                     hiddenCardId = hiddenResultCardId.value,
+                    detailOpenProgressProvider = { dialogOpenProgress.floatValue },
                     setDetail = { resultDetailId = it },
-                    onShowDetailDialog = { originRect, originProvider, dt ->
+                    onShowDetailDialog = { originRect, originProvider, dt, originTopFlat, originBottomFlat ->
                         showFrostedDialog(
                             originRect = originRect,
                             originRectProvider = originProvider,
                             originCornerDp = 24f,
+                            originTopFlat = originTopFlat,
+                            originBottomFlat = originBottomFlat,
                             originCardColor = colors.card,
                             placement = DialogPlacement.CENTER,
                             cornerRadiusDp = 38f,
@@ -1482,17 +1489,52 @@ private fun GroupItem(
     index: Int,
     count: Int,
     modifier: Modifier = Modifier,
+    isAboveDetaching: Boolean = false,
+    isBelowDetaching: Boolean = false,
+    detachProgressProvider: (() -> Float)? = null,
     content: @Composable () -> Unit,
 ) {
-    val top = if (index == 0) 24.dp else 0.dp
-    val bottom = if (index == count - 1) 24.dp else 0.dp
-    Column(
+    val baseTopDp = if (index == 0) com.imaging.capability.ui.components.GroupedCardMorph.GROUP_CORNER_DP else 0f
+    val baseBotDp = if (index == count - 1) com.imaging.capability.ui.components.GroupedCardMorph.GROUP_CORNER_DP else 0f
+    val dynamicNeighbor = (isAboveDetaching || isBelowDetaching) && detachProgressProvider != null
+    val cardModifier = if (dynamicNeighbor) {
         modifier
             .fillMaxWidth()
-            .clip(SmoothRoundedCornerShape(top, top, bottom, bottom))
-            .background(LocalCouiColors.current.card),
-    ) {
-        if (index > 0) GalleryDivider()
+            .graphicsLayer {
+                val p = detachProgressProvider!!()
+                val topDp = if (isBelowDetaching) {
+                    maxOf(baseTopDp, com.imaging.capability.ui.components.GroupedCardMorph.neighborExposedCornerDp(p))
+                } else baseTopDp
+                val botDp = if (isAboveDetaching) {
+                    maxOf(baseBotDp, com.imaging.capability.ui.components.GroupedCardMorph.neighborExposedCornerDp(p))
+                } else baseBotDp
+                translationY = com.imaging.capability.ui.components.GroupedCardMorph
+                    .neighborRecoilDp(p, isAbove = isAboveDetaching) * density
+                shape = SmoothRoundedCornerShape(topDp.dp, topDp.dp, botDp.dp, botDp.dp)
+                clip = true
+            }
+            .background(LocalCouiColors.current.card)
+    } else {
+        modifier
+            .fillMaxWidth()
+            .clip(SmoothRoundedCornerShape(baseTopDp.dp, baseTopDp.dp, baseBotDp.dp, baseBotDp.dp))
+            .background(LocalCouiColors.current.card)
+    }
+    Column(cardModifier) {
+        if (index > 0) {
+            if (isBelowDetaching && detachProgressProvider != null) {
+                Box(
+                    modifier = Modifier.graphicsLayer {
+                        alpha = com.imaging.capability.ui.components.GroupedCardMorph
+                            .lowerNeighborDividerAlpha(detachProgressProvider())
+                    },
+                ) {
+                    GalleryDivider()
+                }
+            } else {
+                GalleryDivider()
+            }
+        }
         content()
     }
 }
@@ -1870,8 +1912,9 @@ private fun ResultsScreen(
     listState: LazyListState,
     detailId: String?,
     hiddenCardId: String?,
+    detailOpenProgressProvider: () -> Float,
     setDetail: (String?) -> Unit,
-    onShowDetailDialog: (Rect?, (() -> Rect?)?, TaskItem) -> Unit,
+    onShowDetailDialog: (Rect?, (() -> Rect?)?, TaskItem, Boolean, Boolean) -> Unit,
 ) {
     val context = LocalContext.current
     val colors = LocalCouiColors.current
@@ -1904,8 +1947,17 @@ private fun ResultsScreen(
                 delay(16)
             }
             shownDetailId.value = dt.id
+            val dtIdx = doneTasks.indexOfFirst { it.id == dt.id }
+            val originTopFlat = dtIdx > 0
+            val originBottomFlat = dtIdx >= 0 && dtIdx < doneTasks.lastIndex
             val origin = cardBoundsById[dt.id]?.let { Rect(it) }
-            onShowDetailDialog(origin, { cardBoundsById[dt.id]?.let { Rect(it) } }, dt)
+            onShowDetailDialog(
+                origin,
+                { cardBoundsById[dt.id]?.let { Rect(it) } },
+                dt,
+                originTopFlat,
+                originBottomFlat,
+            )
         } else if (dt == null) {
             shownDetailId.value = null
         }
@@ -1972,10 +2024,14 @@ private fun ResultsScreen(
                         style = CouiType.metricDisplay, color = colors.labelPrimary)
                 }
             }
+            val activeIdx = if (hiddenCardId != null) doneTasks.indexOfFirst { it.id == hiddenCardId } else -1
             itemsIndexed(doneTasks, key = { _, item -> item.id }, contentType = { _, _ -> "result" }) { idx, task ->
                 GroupItem(
                     index = idx,
                     count = doneTasks.size,
+                    isAboveDetaching = activeIdx > 0 && idx == activeIdx - 1,
+                    isBelowDetaching = activeIdx >= 0 && idx == activeIdx + 1,
+                    detachProgressProvider = detailOpenProgressProvider,
                     modifier = Modifier
                         .onGloballyPositioned { coords ->
                             // Capture full card bounds in root coordinates while unscaled/unhidden
@@ -2212,7 +2268,12 @@ private fun ResultFileRow(
                 .padding(end = 4.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ThumbnailBox(path = t.thumbCachePath ?: t.input.thumbCachePath, modifier = Modifier.size(52.dp).clip(SmoothRoundedCornerShape(10.dp)))
+            ThumbnailBox(
+                path = t.thumbCachePath ?: t.input.thumbCachePath,
+                modifier = Modifier.size(52.dp).clip(SmoothRoundedCornerShape(10.dp)),
+                fallbackExifPath = t.outputPath,
+                fallbackExifUri = t.outputUri ?: t.input.uriString,
+            )
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(t.input.displayName, style = CouiType.headlineXs,
@@ -2458,17 +2519,26 @@ private val studioThumbCache = object : android.util.LruCache<String, android.gr
 }
 
 @Composable
-private fun ThumbnailBox(path: String?, modifier: Modifier = Modifier) {
+private fun ThumbnailBox(
+    path: String?,
+    modifier: Modifier = Modifier,
+    fallbackExifPath: String? = null,
+    fallbackExifUri: String? = null,
+) {
+    val context = LocalContext.current
     val colors = LocalCouiColors.current
-    val initialBitmap = remember(path) {
-        if (path.isNullOrBlank()) null else studioThumbCache.get(path)?.takeIf { !it.isRecycled }
+    val cacheKey = remember(path, fallbackExifPath, fallbackExifUri) {
+        if (path.isNullOrBlank()) "" else if (path.contains("_v2_")) path else "$path|o"
     }
-    val bitmap by produceState<android.graphics.Bitmap?>(initialValue = initialBitmap, path) {
+    val initialBitmap = remember(cacheKey) {
+        if (cacheKey.isBlank()) null else studioThumbCache.get(cacheKey)?.takeIf { !it.isRecycled }
+    }
+    val bitmap by produceState<android.graphics.Bitmap?>(initialValue = initialBitmap, cacheKey) {
         if (path.isNullOrBlank()) {
             value = null
             return@produceState
         }
-        val cached = studioThumbCache.get(path)
+        val cached = studioThumbCache.get(cacheKey)
         if (cached != null && !cached.isRecycled) {
             value = cached
             return@produceState
@@ -2484,9 +2554,37 @@ private fun ThumbnailBox(path: String?, modifier: Modifier = Modifier) {
                 opts.inJustDecodeBounds = false
                 opts.inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
                 opts.inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
-                BitmapFactory.decodeFile(path, opts)?.also { bmp ->
-                    studioThumbCache.put(path, bmp)
+                val decoded = BitmapFactory.decodeFile(path, opts) ?: return@withContext null
+                var orient = 1
+                if (!path.contains("_v2_")) {
+                    // Legacy cached thumbs created before upright-baking: recover EXIF orientation from
+                    // the thumb itself or its source/output DNG so existing portrait cards display upright.
+                    orient = runCatching {
+                        androidx.exifinterface.media.ExifInterface(path).getAttributeInt(
+                            androidx.exifinterface.media.ExifInterface.TAG_ORIENTATION, 1,
+                        )
+                    }.getOrDefault(1)
+                    if (orient !in 2..8 && !fallbackExifPath.isNullOrBlank() && File(fallbackExifPath).isFile) {
+                        orient = runCatching {
+                            androidx.exifinterface.media.ExifInterface(fallbackExifPath).getAttributeInt(
+                                androidx.exifinterface.media.ExifInterface.TAG_ORIENTATION, 1,
+                            )
+                        }.getOrDefault(1)
+                    }
+                    if (orient !in 2..8 && !fallbackExifUri.isNullOrBlank()) {
+                        orient = runCatching {
+                            context.contentResolver.openInputStream(Uri.parse(fallbackExifUri))?.use { ins ->
+                                androidx.exifinterface.media.ExifInterface(ins).getAttributeInt(
+                                    androidx.exifinterface.media.ExifInterface.TAG_ORIENTATION, 1,
+                                )
+                            } ?: 1
+                        }.getOrDefault(1)
+                    }
                 }
+                val finalBmp = DngPipeline.applyExifOrientation(decoded, orient)
+                if (finalBmp !== decoded) decoded.recycle()
+                studioThumbCache.put(cacheKey, finalBmp)
+                finalBmp
             } catch (_: Throwable) {
                 null
             }

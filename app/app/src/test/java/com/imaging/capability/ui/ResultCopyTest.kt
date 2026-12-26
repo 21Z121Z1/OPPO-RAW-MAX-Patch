@@ -83,4 +83,15 @@ class ResultCopyTest {
             com.imaging.capability.data.JobRepository.migratePersistedPreviewMode("JXL_LOSSLESS", 2),
         )
     }
+
+    @Test fun exifOrientationTransformHandlesPortraitAndFlips() {
+        assertEquals(0f to false, com.imaging.capability.engine.DngPipeline.exifOrientationTransform(1))
+        assertEquals(0f to true, com.imaging.capability.engine.DngPipeline.exifOrientationTransform(2))
+        assertEquals(180f to false, com.imaging.capability.engine.DngPipeline.exifOrientationTransform(3))
+        assertEquals(180f to true, com.imaging.capability.engine.DngPipeline.exifOrientationTransform(4))
+        assertEquals(90f to true, com.imaging.capability.engine.DngPipeline.exifOrientationTransform(5))
+        assertEquals(90f to false, com.imaging.capability.engine.DngPipeline.exifOrientationTransform(6))
+        assertEquals(270f to true, com.imaging.capability.engine.DngPipeline.exifOrientationTransform(7))
+        assertEquals(270f to false, com.imaging.capability.engine.DngPipeline.exifOrientationTransform(8))
+    }
 }

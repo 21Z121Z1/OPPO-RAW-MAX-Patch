@@ -68,12 +68,71 @@ internal class FrostedDialogBackBridge {
     var commit: () -> Unit = {}
 }
 
+/**
+ * Coordinates seamless corner and parting physics when a grouped list card (which may have
+ * flat 0 dp top and/or bottom edges touching adjacent cards) lifts into a rounded floating
+ * dialog and docks back into the list:
+ * - Active card: any flat resting edge smoothly rounds 0 -> corner along `smoothStep(0, 0.42, open)`
+ *   so takeoff and landing stay 0 px continuous with the list slot while mid-flight and expanded
+ *   states remain a symmetric G2 squircle.
+ * - Adjacent cards above (`idx - 1`) & below (`idx + 1`): their exposed touching edges smoothly
+ *   round `0 -> 24 dp` while parting by `±4 dp` and fading the lower hairline divider out,
+ *   healing back seamlessly to flat `0 dp` as the active card lands.
+ */
+internal object GroupedCardMorph {
+    const val GROUP_CORNER_DP = 24f
+    const val NEIGHBOR_RECOIL_DP = 4f
+    const val DIVIDER_INSET_DP = 18f
+    const val DIVIDER_HEIGHT_DP = 0.5f
+    const val RIM_STROKE_DP = 1.0f
+
+    fun flatEdgeCornerFactor(open: Float): Float = smoothStep(0f, 0.42f, open)
+
+    fun neighborSplitProgress(open: Float): Float = smoothStep(0f, 0.48f, open)
+
+    /** 0 when floating open, smoothly rising to 1 as the flat docking edge condenses into a hairline divider. */
+    fun rimToDividerSeamProgress(open: Float): Float = 1f - smoothStep(0.06f, 0.44f, open)
+
+    /** Interpolated stroke width (dp): 1.0 dp optical rim -> 0.5 dp GalleryDivider hairline. */
+    fun seamStrokeDp(open: Float): Float {
+        val t = rimToDividerSeamProgress(open)
+        return RIM_STROKE_DP + (DIVIDER_HEIGHT_DP - RIM_STROKE_DP) * t
+    }
+
+    /** Horizontal inset (px) along a flat docking edge: squircle shoulder -> 18 dp GalleryDivider padding. */
+    fun seamInsetPx(edgeCornerPx: Float, density: Float, open: Float): Float {
+        val t = rimToDividerSeamProgress(open)
+        val dividerInsetPx = DIVIDER_INSET_DP * density
+        val rimStartInsetPx = (edgeCornerPx * 0.65f).coerceAtLeast(0f)
+        return rimStartInsetPx + (dividerInsetPx - rimStartInsetPx) * t
+    }
+
+    /** Top divider alpha for the card immediately below the active card (0 while morph owns the seam). */
+    fun lowerNeighborDividerAlpha(open: Float, morphOwnsSeam: Boolean = true): Float =
+        if (morphOwnsSeam) 0f else (1f - smoothStep(0f, 0.24f, open))
+
+    fun neighborExposedCornerDp(open: Float): Float = GROUP_CORNER_DP * neighborSplitProgress(open)
+
+    fun neighborRecoilDp(open: Float, isAbove: Boolean): Float {
+        val mag = NEIGHBOR_RECOIL_DP * neighborSplitProgress(open)
+        return if (isAbove) -mag else mag
+    }
+
+    fun activeTopCornerPx(baseCornerPx: Float, open: Float, originTopFlat: Boolean): Float =
+        if (originTopFlat) baseCornerPx * flatEdgeCornerFactor(open) else baseCornerPx
+
+    fun activeBottomCornerPx(baseCornerPx: Float, open: Float, originBottomFlat: Boolean): Float =
+        if (originBottomFlat) baseCornerPx * flatEdgeCornerFactor(open) else baseCornerPx
+}
+
 /** Descriptor for any same-window frosted morph dialog (confirm, detail report, license notice). */
 internal data class FrostedDialogSpec(
     val id: Long,
     val originRect: Rect?,
     val originRectProvider: (() -> Rect?)? = null,
     val originCornerDp: Float? = null,
+    val originTopFlat: Boolean = false,
+    val originBottomFlat: Boolean = false,
     val originCardColor: Color? = null,
     val placement: DialogPlacement = DialogPlacement.CENTER,
     val cornerRadiusDp: Float = 38f,
@@ -87,7 +146,12 @@ internal data class FrostedDialogSpec(
 )
 
 /** Unscaled ColorOS 17 smooth squircle outline clip matching [SurfaceFrame] during dialog morph flight. */
-private class DialogCardClip(val frame: SurfaceFrame, val scale: Float) : Shape {
+private class DialogCardClip(
+    val frame: SurfaceFrame,
+    val scale: Float,
+    val originTopFlat: Boolean = false,
+    val originBottomFlat: Boolean = false,
+) : Shape {
     override fun createOutline(
         size: Size,
         layoutDirection: LayoutDirection,
@@ -95,6 +159,8 @@ private class DialogCardClip(val frame: SurfaceFrame, val scale: Float) : Shape 
     ): Outline {
         val x = (size.width - frame.width / scale) / 2f
         val y = (size.height - frame.height / scale) / 2f
+        val topR = GroupedCardMorph.activeTopCornerPx(frame.corner, frame.open, originTopFlat) / scale
+        val botR = GroupedCardMorph.activeBottomCornerPx(frame.corner, frame.open, originBottomFlat) / scale
         val p = Path()
         buildSmoothRoundRectPath(
             out = p,
@@ -102,7 +168,10 @@ private class DialogCardClip(val frame: SurfaceFrame, val scale: Float) : Shape 
             top = y,
             right = size.width - x,
             bottom = size.height - y,
-            radius = frame.corner / scale,
+            topLeft = topR,
+            topRight = topR,
+            bottomRight = botR,
+            bottomLeft = botR,
         )
         return Outline.Generic(p)
     }
@@ -334,6 +403,9 @@ internal fun FrostedMorphDialogOverlay(
             preset = CouiGlassPreset.DIALOG,
             dark = colors.isDark,
             sourceSolidColor = spec.originCardColor,
+            originTopFlat = spec.originTopFlat,
+            originBottomFlat = spec.originBottomFlat,
+            seamDividerColor = if (spec.originTopFlat || spec.originBottomFlat) colors.divider else null,
             backdropScaleProvider = backdropScaleProvider,
             backdropBlurProgressProvider = backdropBlurProgressProvider,
             fadeRimWithOpen = spec.originCardColor != null,
@@ -371,7 +443,7 @@ internal fun FrostedMorphDialogOverlay(
                         scaleX = s
                         scaleY = s
                         alpha = srcAlpha
-                        shape = DialogCardClip(f, s)
+                        shape = DialogCardClip(f, s, spec.originTopFlat, spec.originBottomFlat)
                         clip = true
                     },
             ) {
@@ -412,7 +484,7 @@ internal fun FrostedMorphDialogOverlay(
                     scaleX = s
                     scaleY = s
                     alpha = f.contentAlpha
-                    shape = DialogCardClip(f, s)
+                    shape = DialogCardClip(f, s, spec.originTopFlat, spec.originBottomFlat)
                     clip = true
                 }
                 .pointerInput(Unit) {

@@ -176,6 +176,37 @@ class LiquidMorphAndBlurTest {
     }
 
     @Test
+    fun groupedCardMorphSynchronizesActiveAndNeighborCornersContinuously() {
+        val basePx = 84f // 24dp @ 3.5x
+        assertEquals(0f, com.imaging.capability.ui.components.GroupedCardMorph.activeTopCornerPx(basePx, 0f, true), 1e-4f)
+        assertEquals(0f, com.imaging.capability.ui.components.GroupedCardMorph.activeBottomCornerPx(basePx, 0f, true), 1e-4f)
+        assertEquals(basePx, com.imaging.capability.ui.components.GroupedCardMorph.activeTopCornerPx(basePx, 0f, false), 1e-4f)
+        assertEquals(0f, com.imaging.capability.ui.components.GroupedCardMorph.neighborExposedCornerDp(0f), 1e-4f)
+        assertEquals(0f, com.imaging.capability.ui.components.GroupedCardMorph.neighborRecoilDp(0f, true), 1e-4f)
+        assertEquals(0f, com.imaging.capability.ui.components.GroupedCardMorph.lowerNeighborDividerAlpha(0f, morphOwnsSeam = true), 1e-4f)
+        assertEquals(1f, com.imaging.capability.ui.components.GroupedCardMorph.rimToDividerSeamProgress(0f), 1e-4f)
+        assertEquals(0.5f, com.imaging.capability.ui.components.GroupedCardMorph.seamStrokeDp(0f), 1e-4f)
+        assertEquals(18f * 3.5f, com.imaging.capability.ui.components.GroupedCardMorph.seamInsetPx(0f, 3.5f, 0f), 1e-3f)
+
+        val midActive = com.imaging.capability.ui.components.GroupedCardMorph.activeTopCornerPx(basePx, 0.21f, true)
+        val midNeighbor = com.imaging.capability.ui.components.GroupedCardMorph.neighborExposedCornerDp(0.21f)
+        assertTrue("Mid-flight flat edge should be strictly between 0 and base", midActive in 10f..(basePx - 10f))
+        assertTrue("Mid-flight neighbor corner should be strictly between 0 and 24dp", midNeighbor in 2f..22f)
+        assertTrue("Upper neighbor recoils upward", com.imaging.capability.ui.components.GroupedCardMorph.neighborRecoilDp(0.21f, true) < 0f)
+        assertTrue("Lower neighbor recoils downward", com.imaging.capability.ui.components.GroupedCardMorph.neighborRecoilDp(0.21f, false) > 0f)
+        val midSeam = com.imaging.capability.ui.components.GroupedCardMorph.rimToDividerSeamProgress(0.21f)
+        assertTrue("Mid-flight rim-to-divider seam blends smoothly", midSeam in 0.1f..0.9f)
+
+        assertEquals(basePx, com.imaging.capability.ui.components.GroupedCardMorph.activeTopCornerPx(basePx, 1f, true), 1e-4f)
+        assertEquals(basePx, com.imaging.capability.ui.components.GroupedCardMorph.activeBottomCornerPx(basePx, 1f, true), 1e-4f)
+        assertEquals(24f, com.imaging.capability.ui.components.GroupedCardMorph.neighborExposedCornerDp(1f), 1e-4f)
+        assertEquals(-4f, com.imaging.capability.ui.components.GroupedCardMorph.neighborRecoilDp(1f, true), 1e-4f)
+        assertEquals(4f, com.imaging.capability.ui.components.GroupedCardMorph.neighborRecoilDp(1f, false), 1e-4f)
+        assertEquals(0f, com.imaging.capability.ui.components.GroupedCardMorph.rimToDividerSeamProgress(1f), 1e-4f)
+        assertEquals(1.0f, com.imaging.capability.ui.components.GroupedCardMorph.seamStrokeDp(1f), 1e-4f)
+    }
+
+    @Test
     fun liquidMetaballSolveNeverThrowsOnDeepOverlapOrDegenerateCollapsePoses() {
         val solve = LiquidBridgeSolve()
         // Exact crash pose captured on Find X9 Ultra during Photo Picker predictive-back commit:
