@@ -92,11 +92,13 @@ object DngPipeline {
             var bpsTag = 16
             var photometricRaw = 32803
             var inputSampleFormat = 1
+            val inputRawInIfd0: Boolean
 
             val inPfd = ParcelFileDescriptor.open(stagingFile, ParcelFileDescriptor.MODE_READ_ONLY)
             val fd = inPfd.detachFd()
             try {
                 val info = RawJxl.inspectFd(fd)
+                inputRawInIfd0 = info.rawIsIfd0
                 width = info.width
                 height = info.height
                 bpsTag = if (info.bitsPerSample in 8..16) info.bitsPerSample else 16
@@ -178,8 +180,18 @@ object DngPipeline {
 
             // Step 2.5: Forward reversible denoise (cross-device auto noise-field + RGB fit + default FP16 shadow precision)
             var effectivePrivate: ByteArray? = null
-            var outputIsFp16 = false
-            if (restoreDone) {
+            // Without a successful restore the ShortArray contains half-float bit patterns,
+            // not integer Bayer samples. Repack those bits without inventing a recovery payload.
+            val preserveFp16 = inputSampleFormat == 3 && !restoreDone
+            var outputIsFp16 = preserveFp16
+            if (preserveFp16) {
+                // The FP16 writer always declares normalized samples (WhiteLevel = 1).
+                val whiteLevel = tagFirstInt(findTagRawThenIfd0(tagBundle, 50717)) ?: 1
+                if (whiteLevel != 1) {
+                    throw RawJxlException(-7, "无法无损保留该浮点 RAW 的白电平，已停止写入。")
+                }
+                report.appendLine("跳过还原原始噪点，保留 FP16 像素，未重复去噪或生成恢复载荷。")
+            } else if (restoreDone) {
                 if (task.config.keepPrivateData) {
                     ensureNotCancelled(isCancelled)
                     val idStart = System.currentTimeMillis()
@@ -267,7 +279,12 @@ object DngPipeline {
                 rawTags = fixedRaw.toTypedArray()
             }
             val exifTags = tagBundle?.exif ?: emptyArray()
-            val baseIfd0Tags = tagBundle?.ifd0 ?: emptyArray()
+            // collectTagsFd stores RAW tags in the IFD0 list when there is no preview.
+            // The writer merges that list last, so stale FP16 tags would override the restored uint16 format.
+            val ifd0Tags = tagBundle?.ifd0 ?: emptyArray()
+            val baseIfd0Tags = if (restoreDone && inputSampleFormat == 3 && inputRawInIfd0) {
+                ifd0Tags.filterNot { it.tag == 339 || it.tag == 50717 }.toTypedArray()
+            } else ifd0Tags
 
             var ifd0Image: RawJxl.ImageBlob? = null
             var ifd0ExtraTags: Array<RawJxl.Tag> = baseIfd0Tags
@@ -493,7 +510,8 @@ object DngPipeline {
             reporter.onProgress("无损压缩 RAW", 54, 0f, effortLabel)
 
             val baseName = task.input.displayName.substringBeforeLast('.', task.input.displayName).ifBlank { "RAW" }
-            val desiredOutputName = "${baseName}_${task.config.modeTag()}.dng"
+            val outputTag = if (preserveFp16) task.config.previewMode.fileTag else task.config.modeTag()
+            val desiredOutputName = "${baseName}_${outputTag}.dng"
             val tempOutFile = File(context.cacheDir, "out_${task.id}.dng")
             if (tempOutFile.exists()) tempOutFile.delete()
             var outFile = tempOutFile
@@ -578,6 +596,9 @@ object DngPipeline {
             // Verify RAW compression via inspectFd
             run {
                 val outInfo = RawJxl.inspectPath(outFile.absolutePath)
+                check(outInfo.sampleFormat == (if (outputIsFp16) 3 else 1)) {
+                    "输出 RAW 的采样格式与像素类型不一致，已停止写入。"
+                }
                 check(outInfo.compression == 52546) { "输出 RAW Compression 应为 52546 (JPEG XL)，实际 ${outInfo.compression}" }
                 check(outInfo.hasNewRawDigest) { "输出缺少 NewRawImageDigest" }
                 report.appendLine("输出 DNG inspectFd: ${outInfo.width}×${outInfo.height}, Compression=${outInfo.compression} (JPEG XL), rawInIFD0=${outInfo.rawIsIfd0}, hasNewRawDigest=${outInfo.hasNewRawDigest}, DNGPrivateData=${outInfo.hasPrivateData}")
@@ -604,7 +625,7 @@ object DngPipeline {
                 var fallbackFile = File(fallbackDir, desiredOutputName)
                 var suffix = 1
                 while (fallbackFile.exists()) {
-                    fallbackFile = File(fallbackDir, "${baseName}_${task.config.modeTag()}_$suffix.dng")
+                    fallbackFile = File(fallbackDir, "${baseName}_${outputTag}_$suffix.dng")
                     suffix++
                 }
                 if (!outFile.renameTo(fallbackFile)) {
