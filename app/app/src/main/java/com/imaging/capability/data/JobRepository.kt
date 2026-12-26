@@ -292,7 +292,7 @@ class JobRepository(private val context: Context) {
                 val o = JSONObject(cfgStr)
                 _config.value = ProcessConfig(
                     enableRestore = o.optBoolean("restore", false),
-                    previewMode = PreviewMode.fromNameOrDefault(o.optString("pm", PreviewMode.JXL_LOSSLESS.name)),
+                    previewMode = PreviewMode.fromNameOrDefault(o.optString("pm", PreviewMode.KEEP_ORIGINAL.name)),
                     encodeGainMapToJxl = o.optBoolean("gmjxl", true),
                     keepPrivateData = o.optBoolean("kpriv", true),
                     effort = o.optInt("effort", 1).coerceIn(1, 2),
@@ -372,7 +372,7 @@ class JobRepository(private val context: Context) {
         val co = o.getJSONObject("cfg")
         val cfg = ProcessConfig(
             enableRestore = co.optBoolean("restore", false),
-            previewMode = PreviewMode.fromNameOrDefault(co.optString("pm", PreviewMode.JXL_LOSSLESS.name)),
+            previewMode = PreviewMode.fromNameOrDefault(co.optString("pm", PreviewMode.KEEP_ORIGINAL.name)),
             encodeGainMapToJxl = co.optBoolean("gmjxl", true),
             keepPrivateData = co.optBoolean("kpriv", true),
             effort = co.optInt("effort", 1).coerceIn(1, 2),

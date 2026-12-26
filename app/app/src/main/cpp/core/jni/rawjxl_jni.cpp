@@ -23,24 +23,28 @@ struct JniIds {
     jclass clsDngInfo = nullptr;
     jclass clsOwnedPreview = nullptr;
     jclass clsRawImage = nullptr;
+    jclass clsRawImageEx = nullptr;
     jclass clsRestoreResult = nullptr;
     jclass clsTagBundle = nullptr;
     jclass clsDenoiseOptions = nullptr;
     jclass clsDenoiseInfo = nullptr;
     jclass clsDenoiseResult = nullptr;
+    jclass clsDenoiseFp16Result = nullptr;
     jclass clsOppoDngOptions = nullptr;
     jclass clsOppoDngInfo = nullptr;
 
     jmethodID ctorException = nullptr;      // (ILjava/lang/String;)V
     jmethodID ctorTag = nullptr;            // (II[B)V
     jmethodID ctorImageBlob = nullptr;      // (IIIII II[B)V — 7 ints + byte[]
-    jmethodID ctorDngInfo = nullptr;        // (9 ints? count below) — 9 ints + 3 booleans (all Z)
+    jmethodID ctorDngInfo = nullptr;        // (IIIIIIIIIZZZZI)V
     jmethodID ctorOwnedPreview = nullptr;   // (IIIIZ[B)V
     jmethodID ctorRawImage = nullptr;       // (II[S)V
+    jmethodID ctorRawImageEx = nullptr;     // (III[S)V
     jmethodID ctorRestoreResult = nullptr;  // ([SLjava/lang/String;)V
     jmethodID ctorTagBundle = nullptr;      // ([Lio/rawjxl/RawJxl$Tag;...) -> ...
     jmethodID ctorDenoiseInfo = nullptr;    // (IIIIZIILjava/lang/String;Ljava/lang/String;DD[DJJJ[D)V
     jmethodID ctorDenoiseResult = nullptr;  // ([S[BLio/rawjxl/RawJxl$DenoiseInfo;)V
+    jmethodID ctorDenoiseFp16Result = nullptr; // ([SZ[BLio/rawjxl/RawJxl$DenoiseInfo;)V
     jmethodID ctorOppoDngInfo = nullptr;    // (Lio/rawjxl/RawJxl$DenoiseInfo;IIIZII[D)V
 
     jfieldID fTag_tag = nullptr, fTag_type = nullptr, fTag_data = nullptr;
@@ -291,7 +295,8 @@ jobject make_dng_info(JNIEnv* env, const rawjxl_dng_info& d) {
                           static_cast<jint>(d.col_interleave), d.raw_is_ifd0 ? JNI_TRUE : JNI_FALSE,
                           d.has_private_data ? JNI_TRUE : JNI_FALSE,
                           d.has_new_raw_digest ? JNI_TRUE : JNI_FALSE,
-                          d.has_linearization_table ? JNI_TRUE : JNI_FALSE);
+                          d.has_linearization_table ? JNI_TRUE : JNI_FALSE,
+                          static_cast<jint>(d.sample_format ? d.sample_format : 1));
 }
 
 jobjectArray tags_to_array(JNIEnv* env, const std::vector<rawjxl_tag>& tags, uint32_t count) {
@@ -404,26 +409,29 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
     g_ids.clsDngInfo = find_gcls("io/rawjxl/RawJxl$DngInfo");
     g_ids.clsOwnedPreview = find_gcls("io/rawjxl/RawJxl$OwnedPreview");
     g_ids.clsRawImage = find_gcls("io/rawjxl/RawJxl$RawImage");
+    g_ids.clsRawImageEx = find_gcls("io/rawjxl/RawJxl$RawImageEx");
     g_ids.clsRestoreResult = find_gcls("io/rawjxl/RawJxl$RestoreResult");
     g_ids.clsTagBundle = find_gcls("io/rawjxl/RawJxl$TagBundle");
     g_ids.clsDenoiseOptions = find_gcls("io/rawjxl/RawJxl$DenoiseOptions");
     g_ids.clsDenoiseInfo = find_gcls("io/rawjxl/RawJxl$DenoiseInfo");
     g_ids.clsDenoiseResult = find_gcls("io/rawjxl/RawJxl$DenoiseResult");
+    g_ids.clsDenoiseFp16Result = find_gcls("io/rawjxl/RawJxl$DenoiseFp16Result");
     g_ids.clsOppoDngOptions = find_gcls("io/rawjxl/RawJxl$OppoDngOptions");
     g_ids.clsOppoDngInfo = find_gcls("io/rawjxl/RawJxl$OppoDngInfo");
     if (!g_ids.clsException || !g_ids.clsTag || !g_ids.clsImageBlob || !g_ids.clsWriteOptions ||
         !g_ids.clsRepackOptions || !g_ids.clsDngInfo || !g_ids.clsOwnedPreview || !g_ids.clsRawImage ||
-        !g_ids.clsRestoreResult || !g_ids.clsTagBundle ||
+        !g_ids.clsRawImageEx || !g_ids.clsRestoreResult || !g_ids.clsTagBundle ||
         !g_ids.clsDenoiseOptions || !g_ids.clsDenoiseInfo || !g_ids.clsDenoiseResult ||
-        !g_ids.clsOppoDngOptions || !g_ids.clsOppoDngInfo) {
+        !g_ids.clsDenoiseFp16Result || !g_ids.clsOppoDngOptions || !g_ids.clsOppoDngInfo) {
         return JNI_ERR;
     }
 
     g_ids.ctorException = env->GetMethodID(g_ids.clsException, "<init>", "(ILjava/lang/String;)V");
     g_ids.ctorTag = env->GetMethodID(g_ids.clsTag, "<init>", "(II[B)V");
-    g_ids.ctorDngInfo = env->GetMethodID(g_ids.clsDngInfo, "<init>", "(IIIIIIIIIZZZZ)V");
+    g_ids.ctorDngInfo = env->GetMethodID(g_ids.clsDngInfo, "<init>", "(IIIIIIIIIZZZZI)V");
     g_ids.ctorOwnedPreview = env->GetMethodID(g_ids.clsOwnedPreview, "<init>", "(IIIIZ[B)V");
     g_ids.ctorRawImage = env->GetMethodID(g_ids.clsRawImage, "<init>", "(II[S)V");
+    g_ids.ctorRawImageEx = env->GetMethodID(g_ids.clsRawImageEx, "<init>", "(III[S)V");
     g_ids.ctorRestoreResult = env->GetMethodID(g_ids.clsRestoreResult, "<init>", "([SLjava/lang/String;)V");
     g_ids.ctorTagBundle = env->GetMethodID(g_ids.clsTagBundle, "<init>",
         "([Lio/rawjxl/RawJxl$Tag;[Lio/rawjxl/RawJxl$Tag;[Lio/rawjxl/RawJxl$Tag;)V");
@@ -431,6 +439,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
         "(" "IIII" "Z" "II" "Ljava/lang/String;" "Ljava/lang/String;" "DD" "[D" "JJJ" "[D" ")V");
     g_ids.ctorDenoiseResult = env->GetMethodID(g_ids.clsDenoiseResult, "<init>",
         "(" "[S" "[B" "Lio/rawjxl/RawJxl$DenoiseInfo;" ")V");
+    g_ids.ctorDenoiseFp16Result = env->GetMethodID(g_ids.clsDenoiseFp16Result, "<init>",
+        "(" "[S" "Z" "[B" "Lio/rawjxl/RawJxl$DenoiseInfo;" ")V");
     g_ids.ctorOppoDngInfo = env->GetMethodID(g_ids.clsOppoDngInfo, "<init>",
         "(" "Lio/rawjxl/RawJxl$DenoiseInfo;" "III" "Z" "II" "[D" ")V");
 
@@ -610,6 +620,52 @@ JNIEXPORT void JNICALL Java_io_rawjxl_RawJxl_writeDngPath(
     Java_io_rawjxl_RawJxl_writeDngFd(env, nullptr, opts, pixels, stridePixels, static_cast<jint>(fd));
 }
 
+JNIEXPORT void JNICALL Java_io_rawjxl_RawJxl_writeDngFp16Fd(
+    JNIEnv* env, jclass, jobject opts, jshortArray fp16Bits, jint stridePixels, jint outFd) {
+    if (!opts) {
+        throw_rawjxl(env, RAWJXL_ERR_INVALID_ARG, "opts is null");
+        return;
+    }
+    PinArena arena(env);
+    std::vector<jbyteArray> keepArrays;
+    std::vector<jobject> keepObjs;
+    std::vector<std::vector<rawjxl_tag>> tagVecs;
+    std::vector<rawjxl_image_blob> blobSlots;
+    rawjxl_dng_write_options copt{};
+    fill_write_options(env, opts, &copt, arena, &keepArrays, &keepObjs, &tagVecs, &blobSlots);
+    if (env->ExceptionCheck()) return;
+
+    jstring privOwnerStr = static_cast<jstring>(env->GetObjectField(opts, g_ids.fWO_privOwner));
+    UtfChars privOwner(env, privOwnerStr);
+    copt.private_owner = privOwner.p;
+
+    ShortPin px(env, fp16Bits);
+    if (!fp16Bits && !env->ExceptionCheck()) {
+        throw_rawjxl(env, RAWJXL_ERR_INVALID_ARG, "fp16Bits is null");
+        return;
+    }
+    if (env->ExceptionCheck()) return;
+    int32_t rc = rawjxl_dng_write_fp16_fd(&copt, reinterpret_cast<const uint16_t*>(px.p),
+                                          static_cast<size_t>(stridePixels), static_cast<int>(outFd));
+    check_rc(env, rc);
+}
+
+JNIEXPORT void JNICALL Java_io_rawjxl_RawJxl_writeDngFp16Path(
+    JNIEnv* env, jclass, jobject opts, jshortArray fp16Bits, jint stridePixels, jstring path) {
+    UtfChars p(env, path);
+    if (!p.p) {
+        throw_rawjxl(env, RAWJXL_ERR_INVALID_ARG, "path is null");
+        return;
+    }
+    int fd = ::open(p.p, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        throw_rawjxl(env, RAWJXL_ERR_IO, "open output path failed");
+        return;
+    }
+    FdGuard guard(fd, true);
+    Java_io_rawjxl_RawJxl_writeDngFp16Fd(env, nullptr, opts, fp16Bits, stridePixels, static_cast<jint>(fd));
+}
+
 static void repack_common(JNIEnv* env, int in_fd, int out_fd, jobject ropts) {
     if (!ropts) {
         throw_rawjxl(env, RAWJXL_ERR_INVALID_ARG, "repack opts is null");
@@ -741,6 +797,25 @@ JNIEXPORT jobject JNICALL Java_io_rawjxl_RawJxl_readRawU16Fd(JNIEnv* env, jclass
     return env->NewObject(g_ids.clsRawImage, g_ids.ctorRawImage, static_cast<jint>(w), static_cast<jint>(h), arr);
 }
 
+JNIEXPORT jobject JNICALL Java_io_rawjxl_RawJxl_readRawAnyFd(JNIEnv* env, jclass, jint fd) {
+    uint16_t* px = nullptr;
+    uint32_t w = 0, h = 0, sf = 1;
+    int32_t rc = rawjxl_dng_read_raw_any_fd(static_cast<int>(fd), &px, &w, &h, &sf);
+    if (rc != RAWJXL_OK) {
+        throw_rawjxl(env, rc, "readRawAnyFd failed");
+        return nullptr;
+    }
+    jsize count = static_cast<jsize>(static_cast<uint64_t>(w) * h);
+    jshortArray arr = env->NewShortArray(count);
+    if (arr && count > 0) {
+        env->SetShortArrayRegion(arr, 0, count, reinterpret_cast<const jshort*>(px));
+    }
+    rawjxl_free(px);
+    if (!arr) return nullptr;
+    return env->NewObject(g_ids.clsRawImageEx, g_ids.ctorRawImageEx,
+                          static_cast<jint>(w), static_cast<jint>(h), static_cast<jint>(sf), arr);
+}
+
 static jobjectArray extract_previews_on_fd(JNIEnv* env, int fd) {
     rawjxl_owned_blob* blobs = nullptr;
     uint32_t count = 0;
@@ -858,6 +933,54 @@ JNIEXPORT jobject JNICALL Java_io_rawjxl_RawJxl_oppoRestore(
     return res;
 }
 
+JNIEXPORT jobject JNICALL Java_io_rawjxl_RawJxl_oppoRestoreFp16(
+    JNIEnv* env, jclass, jshortArray fp16Bits, jint width, jint height, jbyteArray payload) {
+    if (!fp16Bits || !payload || width <= 0 || height <= 0) {
+        throw_rawjxl(env, RAWJXL_ERR_INVALID_ARG, "invalid arguments to oppoRestoreFp16");
+        return nullptr;
+    }
+    jsize expected = static_cast<jsize>(width) * static_cast<jsize>(height);
+    if (env->GetArrayLength(fp16Bits) != expected) {
+        throw_rawjxl(env, RAWJXL_ERR_INVALID_ARG, "fp16Bits.length != width*height");
+        return nullptr;
+    }
+    ShortPin in_pin(env, fp16Bits);
+    if (!in_pin.p) {
+        if (!env->ExceptionCheck()) throw_rawjxl(env, RAWJXL_ERR_INVALID_ARG, "failed to pin fp16Bits");
+        return nullptr;
+    }
+    jshortArray out_short = env->NewShortArray(expected);
+    if (!out_short) return nullptr;
+    jshort* out_p = env->GetShortArrayElements(out_short, nullptr);
+    if (!out_p) return nullptr;
+
+    jsize pn = env->GetArrayLength(payload);
+    jbyte* pp = env->GetByteArrayElements(payload, nullptr);
+    if (!pp) {
+        env->ReleaseShortArrayElements(out_short, out_p, JNI_ABORT);
+        return nullptr;
+    }
+    char sha_hex[65] = {0};
+    int32_t rc = rawjxl_oppo_restore_fp16(
+        reinterpret_cast<const uint16_t*>(in_pin.p), reinterpret_cast<uint16_t*>(out_p),
+        static_cast<uint32_t>(width), static_cast<uint32_t>(height),
+        reinterpret_cast<const uint8_t*>(pp), static_cast<size_t>(pn), sha_hex);
+    env->ReleaseByteArrayElements(payload, pp, JNI_ABORT);
+    if (rc == RAWJXL_OK) {
+        env->ReleaseShortArrayElements(out_short, out_p, 0);
+        out_p = nullptr;
+    } else {
+        env->ReleaseShortArrayElements(out_short, out_p, JNI_ABORT);
+        out_p = nullptr;
+        throw_rawjxl(env, rc, "oppoRestoreFp16 failed");
+        return nullptr;
+    }
+    jstring sha_str = to_jstring(env, sha_hex);
+    jobject res = env->NewObject(g_ids.clsRestoreResult, g_ids.ctorRestoreResult, out_short, sha_str);
+    env->DeleteLocalRef(sha_str);
+    return res;
+}
+
 JNIEXPORT jobject JNICALL Java_io_rawjxl_RawJxl_oppoDenoise(
     JNIEnv* env, jclass, jshortArray orig, jint width, jint height, jobject opts) {
     if (!orig || width <= 0 || height <= 0) {
@@ -937,6 +1060,91 @@ JNIEXPORT jobject JNICALL Java_io_rawjxl_RawJxl_oppoDenoise(
     jobject jinfo = make_denoise_info_jobj(env, info);
     if (!jinfo || env->ExceptionCheck()) return nullptr;
     jobject res = env->NewObject(g_ids.clsDenoiseResult, g_ids.ctorDenoiseResult, out_short, out_pay, jinfo);
+    env->DeleteLocalRef(jinfo);
+    return res;
+}
+
+JNIEXPORT jobject JNICALL Java_io_rawjxl_RawJxl_oppoDenoiseFp16(
+    JNIEnv* env, jclass, jshortArray orig, jint width, jint height, jobject opts) {
+    if (!orig || width <= 0 || height <= 0) {
+        throw_rawjxl(env, RAWJXL_ERR_INVALID_ARG, "invalid arguments to oppoDenoiseFp16");
+        return nullptr;
+    }
+    const int64_t expected64 = static_cast<int64_t>(width) * height;
+    if (expected64 > 0x7fffffffLL || env->GetArrayLength(orig) != static_cast<jsize>(expected64)) {
+        throw_rawjxl(env, RAWJXL_ERR_INVALID_ARG, "orig.length != width*height");
+        return nullptr;
+    }
+    const jsize expected = static_cast<jsize>(expected64);
+
+    StrFieldArg s_make(env, opts, opts ? g_ids.fDO_make : nullptr);
+    StrFieldArg s_model(env, opts, opts ? g_ids.fDO_model : nullptr);
+    StrFieldArg s_ucm(env, opts, opts ? g_ids.fDO_ucm : nullptr);
+    StrFieldArg s_forceGen(env, opts, opts ? g_ids.fDO_forceGen : nullptr);
+    StrFieldArg s_cfaPat(env, opts, opts ? g_ids.fDO_cfaPat : nullptr);
+
+    rawjxl_oppo_denoise_options opt{};
+    rawjxl_oppo_denoise_options* opt_p = nullptr;
+    if (opts) {
+        opt.struct_size = sizeof(opt);
+        opt.make = s_make.p;
+        opt.model = s_model.p;
+        opt.unique_camera_model = s_ucm.p;
+        opt.force_gen = s_forceGen.p;
+        opt.focal_mm = env->GetDoubleField(opts, g_ids.fDO_focal);
+        opt.white_level = static_cast<uint32_t>(env->GetIntField(opts, g_ids.fDO_wl));
+        opt.zero_black_level = env->GetBooleanField(opts, g_ids.fDO_zbl) ? 1 : 0;
+        opt.cfa_id = env->GetIntField(opts, g_ids.fDO_cfaId);
+        opt.cfa_pattern = s_cfaPat.p;
+        opt.force_branch = env->GetIntField(opts, g_ids.fDO_branch);
+        opt.disable_hw_sin = env->GetBooleanField(opts, g_ids.fDO_hwSin) ? 1 : 0;
+        opt.num_threads = env->GetIntField(opts, g_ids.fDO_threads);
+        opt.skip_self_verify = env->GetBooleanField(opts, g_ids.fDO_skipVer) ? 1 : 0;
+        opt_p = &opt;
+    }
+
+    ShortPin in_pin(env, orig);
+    if (!in_pin.p) {
+        if (!env->ExceptionCheck()) throw_rawjxl(env, RAWJXL_ERR_INVALID_ARG, "failed to pin orig");
+        return nullptr;
+    }
+    jshortArray out_short = env->NewShortArray(expected);
+    if (!out_short) return nullptr;
+    jshort* out_p = env->GetShortArrayElements(out_short, nullptr);
+    if (!out_p) return nullptr;
+
+    uint8_t* payload = nullptr;
+    size_t payload_size = 0;
+    int32_t is_fp16 = 0;
+    rawjxl_oppo_denoise_info info{};
+    int32_t rc = rawjxl_oppo_denoise_fp16(
+        reinterpret_cast<const uint16_t*>(in_pin.p), reinterpret_cast<uint16_t*>(out_p),
+        static_cast<uint32_t>(width), static_cast<uint32_t>(height),
+        opt_p, &is_fp16, &payload, &payload_size, &info);
+
+    if (rc != RAWJXL_OK || payload_size > 0x7fffffffULL) {
+        if (payload) rawjxl_free(payload);
+        env->ReleaseShortArrayElements(out_short, out_p, JNI_ABORT);
+        throw_rawjxl(env, rc == RAWJXL_OK ? RAWJXL_ERR_TOO_LARGE : rc, "oppoDenoiseFp16 failed");
+        return nullptr;
+    }
+    env->ReleaseShortArrayElements(out_short, out_p, 0);
+
+    jbyteArray out_pay = env->NewByteArray(static_cast<jsize>(payload_size));
+    if (!out_pay) {
+        rawjxl_free(payload);
+        return nullptr;
+    }
+    if (payload_size > 0) {
+        env->SetByteArrayRegion(out_pay, 0, static_cast<jsize>(payload_size), reinterpret_cast<const jbyte*>(payload));
+    }
+    rawjxl_free(payload);
+    if (env->ExceptionCheck()) return nullptr;
+
+    jobject jinfo = make_denoise_info_jobj(env, info);
+    if (!jinfo || env->ExceptionCheck()) return nullptr;
+    jobject res = env->NewObject(g_ids.clsDenoiseFp16Result, g_ids.ctorDenoiseFp16Result,
+                                 out_short, is_fp16 ? JNI_TRUE : JNI_FALSE, out_pay, jinfo);
     env->DeleteLocalRef(jinfo);
     return res;
 }

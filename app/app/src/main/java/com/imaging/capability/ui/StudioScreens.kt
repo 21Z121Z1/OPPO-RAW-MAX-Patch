@@ -33,7 +33,6 @@ import com.imaging.capability.ui.components.defaultOpticalBlurMaxPx
 import com.imaging.capability.ui.components.drawLiquidMetaballBridge
 import com.imaging.capability.ui.components.opticalDepthScale
 import com.imaging.capability.ui.components.smoothStep
-import com.imaging.capability.ui.components.unifiedModalBlurProgress
 import com.imaging.capability.ui.components.visualBaselineSlot
 import com.imaging.capability.ui.components.SurfaceBackCallback
 import android.content.ClipData
@@ -262,13 +261,14 @@ fun StudioRoot(
         LiveOpticalBlurCache(defaultOpticalBlurMaxPx(density))
     }
     val settingsOpenProgress = remember { mutableFloatStateOf(0f) }
+    val settingsBlurProgress = remember { mutableFloatStateOf(0f) }
     val settingsFrameState = remember { mutableStateOf<SurfaceFrame?>(null) }
     val aboutOpenProgress = remember { mutableFloatStateOf(0f) }
+    val aboutBlurProgress = remember { mutableFloatStateOf(0f) }
     val galleryOpenProgress = remember { mutableFloatStateOf(0f) }
+    val galleryBlurProgress = remember { mutableFloatStateOf(0f) }
     val dialogOpenProgress = remember { mutableFloatStateOf(0f) }
-    val backDragProgress = remember { mutableFloatStateOf(0f) }
-    val commitBlurRatio = remember { mutableFloatStateOf(1f) }
-    val backDragRelaxJob = remember { arrayOfNulls<kotlinx.coroutines.Job>(1) }
+    val dialogBlurProgress = remember { mutableFloatStateOf(0f) }
     val aboutNativeViewRef = remember { arrayOfNulls<View>(1) }
     val lastAboutBlurEff = remember { arrayOfNulls<android.graphics.RenderEffect>(1) }
     val lastBarBlurEff = remember { arrayOfNulls<android.graphics.RenderEffect>(1) }
@@ -457,26 +457,8 @@ fun StudioRoot(
         val hasDialog = activeDialog != null
         val callback = if (activity != null && (hasDialog || showGallery || showAbout || openSpace != StudioSpaceOverlay.MODE_NONE || overlayClosing)) {
             val decor = activity.window.decorView
-            fun relaxBackDrag(durationMs: Int) {
-                backDragRelaxJob[0]?.cancel()
-                val startVal = backDragProgress.floatValue
-                if (startVal <= 0.001f) {
-                    backDragProgress.floatValue = 0f
-                    return
-                }
-                backDragRelaxJob[0] = rootScope.launch {
-                    animate(
-                        initialValue = startVal,
-                        targetValue = 0f,
-                        animationSpec = tween(durationMillis = durationMs, easing = FastOutSlowInEasing),
-                    ) { v, _ -> backDragProgress.floatValue = v }
-                }
-            }
             SurfaceBackCallback(
                 start = {
-                    backDragRelaxJob[0]?.cancel()
-                    commitBlurRatio.floatValue = 1f
-                    backDragProgress.floatValue = 0f
                     when {
                         hasDialog -> dialogBackBridge.grab()
                         showGallery -> galleryBackBridge.grab()
@@ -485,8 +467,6 @@ fun StudioRoot(
                     }
                 },
                 progress = { p, dx, dy, right ->
-                    val pullP = (kotlin.math.abs(dx) / (decor.width * 0.28f).coerceAtLeast(1f)).coerceIn(0f, 1f)
-                    backDragProgress.floatValue = maxOf(p.coerceIn(0f, 1f), pullP)
                     when {
                         hasDialog -> dialogBackBridge.motion?.drag(p, dx, dy, right, decor.width, decor.height,
                             decor.resources.displayMetrics.density)
@@ -498,8 +478,6 @@ fun StudioRoot(
                     }
                 },
                 cancel = {
-                    commitBlurRatio.floatValue = 1f
-                    relaxBackDrag(220)
                     when {
                         hasDialog -> dialogBackBridge.cancel()
                         showGallery -> galleryBackBridge.cancel()
@@ -508,23 +486,6 @@ fun StudioRoot(
                     }
                 },
                 commit = {
-                    backDragRelaxJob[0]?.cancel()
-                    // Freeze the exact instantaneous blur/open ratio at release so blur glides
-                    // strictly monotonically down to 0 with ZERO upward jump on finger lift!
-                    val activeOpen = when {
-                        hasDialog -> dialogOpenProgress.floatValue
-                        showGallery -> galleryOpenProgress.floatValue
-                        showAbout -> aboutOpenProgress.floatValue
-                        else -> settingsOpenProgress.floatValue
-                    }
-                    val dragP = backDragProgress.floatValue
-                    if (dragP > 0.001f && activeOpen > 0.01f) {
-                        val curBlurP = unifiedModalBlurProgress(activeOpen, dragP, 1f)
-                        commitBlurRatio.floatValue = (curBlurP / activeOpen).coerceIn(0f, 1f)
-                    } else {
-                        commitBlurRatio.floatValue = 1f
-                    }
-                    backDragProgress.floatValue = 0f
                     when {
                         hasDialog -> dialogBackBridge.commit()
                         showGallery -> galleryBackBridge.commit()
@@ -536,11 +497,6 @@ fun StudioRoot(
         } else null
         onDispose {
             callback?.remove()
-            backDragRelaxJob[0]?.cancel()
-            // NEVER reset commitBlurRatio here! commit() triggers overlayClosing = true which
-            // recomposes this DisposableEffect on the very next frame; resetting commitBlurRatio
-            // to 1f here was causing the blur to jump right back up after finger release!
-            // commitBlurRatio resets automatically once pageOpen reaches 0.
         }
     }
 
@@ -574,19 +530,11 @@ fun StudioRoot(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    val pageOpen = maxOf(
-                        aboutOpenProgress.floatValue,
-                        galleryOpenProgress.floatValue,
-                        settingsOpenProgress.floatValue,
-                        dialogOpenProgress.floatValue,
-                    )
-                    if (pageOpen <= 0.001f && commitBlurRatio.floatValue < 1f) {
-                        commitBlurRatio.floatValue = 1f
-                    }
-                    val blurP = unifiedModalBlurProgress(
-                        pageOpen,
-                        backDragProgress.floatValue,
-                        commitBlurRatio.floatValue,
+                    val blurP = maxOf(
+                        aboutBlurProgress.floatValue,
+                        galleryBlurProgress.floatValue,
+                        settingsBlurProgress.floatValue,
+                        dialogBlurProgress.floatValue,
                     )
                     val depthScale = opticalDepthScale(blurP)
                     scaleX = depthScale
@@ -828,7 +776,7 @@ fun StudioRoot(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .graphicsLayer { alpha = settingsOpenProgress.floatValue }
+                .graphicsLayer { alpha = settingsBlurProgress.floatValue }
                 .background(settingsScrimColor),
         )
 
@@ -859,15 +807,10 @@ fun StudioRoot(
                     restingCapsuleOrigin.setEmpty()
                 }
                 .graphicsLayer {
-                    val barOpen = maxOf(
-                        aboutOpenProgress.floatValue,
-                        galleryOpenProgress.floatValue,
-                        dialogOpenProgress.floatValue,
-                    )
-                    val barBlurP = unifiedModalBlurProgress(
-                        barOpen,
-                        backDragProgress.floatValue,
-                        commitBlurRatio.floatValue,
+                    val barBlurP = maxOf(
+                        aboutBlurProgress.floatValue,
+                        galleryBlurProgress.floatValue,
+                        dialogBlurProgress.floatValue,
                     )
                     val depthScale = opticalDepthScale(barBlurP)
                     scaleX = depthScale
@@ -898,15 +841,10 @@ fun StudioRoot(
                 backdropBaseColor = colors.backgroundWithCard,
                 dark = colors.isDark,
                 activeProvider = {
-                    val barOpen = maxOf(
-                        aboutOpenProgress.floatValue,
-                        galleryOpenProgress.floatValue,
-                        dialogOpenProgress.floatValue,
-                    )
-                    val barBlurP = unifiedModalBlurProgress(
-                        barOpen,
-                        backDragProgress.floatValue,
-                        commitBlurRatio.floatValue,
+                    val barBlurP = maxOf(
+                        aboutBlurProgress.floatValue,
+                        galleryBlurProgress.floatValue,
+                        dialogBlurProgress.floatValue,
                     )
                     opticalBlurCache.decalEffectForProgress(barBlurP) != null &&
                         (bottomBarHost?.isBlurSafeGlassActive() == true)
@@ -998,19 +936,10 @@ fun StudioRoot(
                 sourceSolidColor = null,
                 sourceLandingAlphaProvider = { overlayRef[0]?.sourceLandingAlpha ?: 1f },
                 backdropScaleProvider = {
-                    val p = unifiedModalBlurProgress(
-                        settingsOpenProgress.floatValue,
-                        backDragProgress.floatValue,
-                        commitBlurRatio.floatValue,
-                    )
-                    opticalDepthScale(p)
+                    opticalDepthScale(settingsBlurProgress.floatValue)
                 },
                 backdropBlurProgressProvider = {
-                    unifiedModalBlurProgress(
-                        settingsOpenProgress.floatValue,
-                        backDragProgress.floatValue,
-                        commitBlurRatio.floatValue,
-                    )
+                    settingsBlurProgress.floatValue
                 },
                 drawRim = false,
                 keepShadowDuringMorph = true,
@@ -1029,6 +958,7 @@ fun StudioRoot(
                     externalLocalGlassActive = useLocalSettingsGlass
                     onClosingChanged = { overlayClosing = it }
                     onOpenProgressChanged = { settingsOpenProgress.floatValue = it }
+                    onBlurProgressChanged = { settingsBlurProgress.floatValue = it }
                     onFrameChanged = { f ->
                         settingsFrameState.value = f
                         Snapshot.sendApplyNotifications()
@@ -1061,6 +991,7 @@ fun StudioRoot(
                 ov.binaryNativeSourceHandoff = bottomBarHost != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
                 ov.onClosingChanged = { overlayClosing = it }
                 ov.onOpenProgressChanged = { settingsOpenProgress.floatValue = it }
+                ov.onBlurProgressChanged = { settingsBlurProgress.floatValue = it }
                 ov.onFrameChanged = { f ->
                     settingsFrameState.value = f
                     Snapshot.sendApplyNotifications()
@@ -1112,6 +1043,7 @@ fun StudioRoot(
                     aboutSourceScale.floatValue = scale
                 },
                 onOpenProgress = { aboutOpenProgress.floatValue = it },
+                onBlurProgress = { aboutBlurProgress.floatValue = it },
                 mainBackdropLayer = mainPageBackdropLayer,
                 aboutBackdropLayer = aboutPageBackdropLayer,
                 captureBackdropForDialog = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S && activeDialog != null,
@@ -1134,6 +1066,7 @@ fun StudioRoot(
                 },
                 onClosed = {
                     aboutOpenProgress.floatValue = 0f
+                    aboutBlurProgress.floatValue = 0f
                     aboutSourceScale.floatValue = 1f
                     aboutSourceAlpha.floatValue = 1f
                     showAbout = false
@@ -1160,6 +1093,7 @@ fun StudioRoot(
                     }
                 },
                 onOpenProgress = { galleryOpenProgress.floatValue = it },
+                onBlurProgress = { galleryBlurProgress.floatValue = it },
                 mainBackdropLayer = mainPageBackdropLayer,
                 backdrop = aboutBackdrop,
                 onDeliver = { uris -> actions.onDeliverPickerUris(uris) },
@@ -1167,6 +1101,7 @@ fun StudioRoot(
                 onOpenSaf = { actions.onSafOpen() },
                 onClosed = {
                     galleryOpenProgress.floatValue = 0f
+                    galleryBlurProgress.floatValue = 0f
                     sourceButton(false)?.let { v ->
                         v.visibility = android.view.View.VISIBLE
                         v.alpha = 1f
@@ -1187,25 +1122,16 @@ fun StudioRoot(
                 backdropLayer = if (showAbout) aboutPageBackdropLayer else mainPageBackdropLayer,
                 backdropBaseColor = colors.backgroundWithCard,
                 backdropScaleProvider = {
-                    if (showAbout) 1f else {
-                        val p = unifiedModalBlurProgress(
-                            dialogOpenProgress.floatValue,
-                            backDragProgress.floatValue,
-                            commitBlurRatio.floatValue,
-                        )
-                        opticalDepthScale(p)
-                    }
+                    if (showAbout) 1f else opticalDepthScale(dialogBlurProgress.floatValue)
                 },
                 backdropBlurProgressProvider = {
-                    unifiedModalBlurProgress(
-                        dialogOpenProgress.floatValue,
-                        backDragProgress.floatValue,
-                        commitBlurRatio.floatValue,
-                    )
+                    dialogBlurProgress.floatValue
                 },
                 onOpenProgress = { dialogOpenProgress.floatValue = it },
+                onBlurProgress = { dialogBlurProgress.floatValue = it },
                 onClosed = {
                     dialogOpenProgress.floatValue = 0f
+                    dialogBlurProgress.floatValue = 0f
                     spec.onClosedCallback?.invoke()
                     if (activeDialog?.id == spec.id) activeDialog = null
                 },
@@ -1243,6 +1169,7 @@ private fun AboutMorphOverlay(
     origin: () -> Rect?,
     onSource: (Float, Float) -> Unit,
     onOpenProgress: (Float) -> Unit,
+    onBlurProgress: (Float) -> Unit = {},
     mainBackdropLayer: GraphicsLayer?,
     aboutBackdropLayer: GraphicsLayer,
     captureBackdropForDialog: Boolean,
@@ -1266,6 +1193,7 @@ private fun AboutMorphOverlay(
     val latestClosed by rememberUpdatedState(onClosed)
     val latestOrigin by rememberUpdatedState(origin)
     val latestOnOpenProgress by rememberUpdatedState(onOpenProgress)
+    val latestOnBlurProgress by rememberUpdatedState(onBlurProgress)
     val midFlightRimPath = remember { androidx.compose.ui.graphics.Path() }
     fun expanded() = SurfaceFrame.of(bounds, 0f, 1f)
     fun source(): SurfaceFrame {
@@ -1273,7 +1201,7 @@ private fun AboutMorphOverlay(
         if (rect != null && !rect.isEmpty && Rect.intersects(rect, bounds)) {
             return SurfaceFrame.of(rect, minOf(rect.width(), rect.height()) / 2f, 0f)
         }
-        return expanded().copy(open = 0f)
+        return expanded().copy(open = 0f, blur = 0f)
     }
     val dpScale = androidx.compose.ui.platform.LocalDensity.current.density
     fun boundaryErrPx(f: SurfaceFrame): Float {
@@ -1285,6 +1213,7 @@ private fun AboutMorphOverlay(
             render = { f ->
                 frame.value = f
                 latestOnOpenProgress(f.open)
+                latestOnBlurProgress(f.blur)
                 // Unified sub-pixel binary handoff identical to Settings & Photo Picker (<= 0.30 dp
                 // on all 4 outer edges + corner radius -> zero last-frame pop or double contour).
                 onSource(SourceHandoff.binaryRealSourceAlpha(boundaryErrPx(f), dpScale), f.sourceScale)
@@ -1311,6 +1240,7 @@ private fun AboutMorphOverlay(
             backBridge.commit = {}
             backBridge.grab = {}
             latestOnOpenProgress(0f)
+            latestOnBlurProgress(0f)
             onSource(1f, 1f)
         }
     }
@@ -1327,7 +1257,7 @@ private fun AboutMorphOverlay(
         // API 30 fallback static blurred backdrop (API 31+ uses live GPU optical blur on the underlying page).
         if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) {
             AndroidView(
-                modifier = Modifier.fillMaxSize().graphicsLayer { alpha = frame.value?.open ?: 0f },
+                modifier = Modifier.fillMaxSize().graphicsLayer { alpha = frame.value?.blur ?: 0f },
                 factory = { ctx ->
                     BackdropBlurView(ctx).apply {
                         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -1337,7 +1267,7 @@ private fun AboutMorphOverlay(
                 update = { v -> v.applyModalRecipe(recipe, backdrop) },
             )
         }
-        Box(Modifier.fillMaxSize().graphicsLayer { alpha = frame.value?.open ?: 0f }
+        Box(Modifier.fillMaxSize().graphicsLayer { alpha = frame.value?.blur ?: 0f }
             .background(Color(recipe.scrimColor)).pointerInput(Unit) {
                 detectTapGestures { offset ->
                     val rect = latestOrigin()
@@ -1887,6 +1817,8 @@ private fun TaskCompactItem(t: TaskItem, onViewResult: () -> Unit, onRetry: () -
                     )
                     val tag = buildString {
                         append(previewModeDisplayLabel(t.previewModeUsed ?: t.config.previewMode.fileTag))
+                        if (t.detailReport.contains("FP16 无损 JPEG XL") || t.detailReport.contains("FP16 无损 JXL")) append(" · FP16")
+                        if (!t.restoreDone && t.detailReport.contains("仅压缩，未执行降噪")) append(" · 仅压缩未降噪")
                         append(restoreResultSuffix(t.restoreDone))
                         if (t.sizeChangeLabel.isNotBlank()) append(" · ${t.sizeChangeLabel}")
                     }
@@ -2082,7 +2014,8 @@ private fun parseResultMetrics(dt: TaskItem): List<ResultMetricRow> {
     if (resMatch != null) {
         rows.add(ResultMetricRow("分辨率", resMatch.groupValues[1]))
     }
-    rows.add(ResultMetricRow("编码格式", "RAW → JPEG XL 无损"))
+    val isFp16Out = report.contains("FP16 无损 JPEG XL") || report.contains("FP16 无损 JXL")
+    rows.add(ResultMetricRow("编码格式", if (isFp16Out) "RAW → FP16 无损 JPEG XL" else "RAW → JPEG XL 无损"))
     val previewBase = previewModeDisplayLabel(dt.previewModeUsed ?: dt.config.previewMode.fileTag)
     val previewVal = when {
         dt.config.previewMode == PreviewMode.REMOVE -> "已移除（不含 HDR）"
@@ -2093,8 +2026,11 @@ private fun parseResultMetrics(dt: TaskItem): List<ResultMetricRow> {
     rows.add(ResultMetricRow("内嵌预览", previewVal))
     val noiseVal = when {
         dt.restoreDone -> "已还原原始噪点"
+        report.contains("mode=1") && report.contains("profile=frame_rgb") ->
+            if (dt.config.keepPrivateData) "跨机型本帧拟合去噪（可还原）" else "跨机型本帧拟合去噪"
         report.contains("mode=1") || report.contains("mode=2") ->
             if (dt.config.keepPrivateData) "可逆去噪（可还原）" else "可逆去噪"
+        report.contains("仅压缩，未执行降噪") -> "仅压缩，未执行降噪"
         else -> "保留原始像素"
     }
     rows.add(ResultMetricRow("噪点处理", noiseVal))
@@ -2245,10 +2181,10 @@ private fun ResultDetailDialogBody(
  * to one vocabulary shared with Settings. Unknown future values are shown verbatim, not guessed.
  */
 internal fun previewModeDisplayLabel(fileTagOrStoredLabel: String?): String = when (fileTagOrStoredLabel) {
-    "jxl", "无损 JPEG XL 预览" -> "无损 JPEG XL 预览"
+    "jxl", "无损 JXL 预览", "无损 JPEG XL 预览" -> "无损 JPEG XL 预览"
     "keep", "保持不变" -> "保留原始 JPEG 预览"
     "noprev", "去除预览" -> "移除内嵌预览"
-    else -> fileTagOrStoredLabel?.takeIf { it.isNotBlank() } ?: "无损 JPEG XL 预览"
+    else -> fileTagOrStoredLabel?.takeIf { it.isNotBlank() } ?: "保留原始 JPEG 预览"
 }
 
 /** [TaskItem.restoreDone] records OPPO's reverse-restore step, not forward noise reduction. */
@@ -2287,8 +2223,13 @@ private fun ResultFileRow(
                 colorFilter = ColorFilter.tint(colors.labelSecondary))
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(previewModeDisplayLabel(t.previewModeUsed ?: t.config.previewMode.fileTag) +
-                restoreResultSuffix(t.restoreDone), style = CouiType.bodyS,
+            val rowSubtitle = buildString {
+                append(previewModeDisplayLabel(t.previewModeUsed ?: t.config.previewMode.fileTag))
+                if (t.detailReport.contains("FP16 无损 JPEG XL") || t.detailReport.contains("FP16 无损 JXL")) append(" · FP16")
+                if (!t.restoreDone && t.detailReport.contains("仅压缩，未执行降噪")) append(" · 仅压缩未降噪")
+                append(restoreResultSuffix(t.restoreDone))
+            }
+            Text(rowSubtitle, style = CouiType.bodyS,
                 color = colors.labelSecondary, modifier = Modifier.weight(1f))
             TextAction("分享", onShare)
             TextAction("导出", onExport)

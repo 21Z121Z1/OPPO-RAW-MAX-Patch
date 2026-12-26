@@ -89,6 +89,7 @@ object DngPipeline {
             var split: UltraHdrJpeg.UltraHdrSplit? = null
             var bpsTag = 16
             var photometricRaw = 32803
+            var inputSampleFormat = 1
 
             val inPfd = ParcelFileDescriptor.open(stagingFile, ParcelFileDescriptor.MODE_READ_ONLY)
             val fd = inPfd.detachFd()
@@ -98,10 +99,11 @@ object DngPipeline {
                 height = info.height
                 bpsTag = if (info.bitsPerSample in 8..16) info.bitsPerSample else 16
                 photometricRaw = info.photometric
-                report.appendLine("源 RAW 信息: ${width}×${height}, Compression=${info.compression}, Photometric=${info.photometric}, BPS=$bpsTag, tile=${info.tileWidth}×${info.tileLength}, rawInIFD0=${info.rawIsIfd0}, hasPrivateData=${info.hasPrivateData}")
+                inputSampleFormat = info.sampleFormat
+                report.appendLine("源 RAW 信息: ${width}×${height}, Compression=${info.compression}, SampleFormat=${info.sampleFormat}, Photometric=${info.photometric}, BPS=$bpsTag, tile=${info.tileWidth}×${info.tileLength}, rawInIFD0=${info.rawIsIfd0}, hasPrivateData=${info.hasPrivateData}")
 
-                if (info.compression == 52546) {
-                    throw RawJxlException(-7, "该文件已是 JPEG XL 编码的 DNG，无需重复压缩。请选择原始 RAW 或未压缩 DNG 文件。")
+                if (info.compression == 52546 && !task.config.enableRestore) {
+                    throw RawJxlException(-7, "该文件已是 JPEG XL 编码的 DNG，无需重复压缩。如需还原原始噪点，请开启设置中的「还原原始噪点」。")
                 }
 
                 // Read metadata & private payload while fd open
@@ -136,25 +138,32 @@ object DngPipeline {
 
                 reporter.onProgress("解析 RAW 图像", 8, 5f, "")
                 ensureNotCancelled(isCancelled)
-                val rawImg = RawJxl.readRawU16Fd(fd)
+                val rawImg = RawJxl.readRawAnyFd(fd)
                 workingPixels = rawImg.pixels
-                report.appendLine("RAW 解码完成: ${fmtBytes((width.toLong() * height * 2L))} Bayer 原始像素")
+                inputSampleFormat = rawImg.sampleFormat
+                val fmtLabel = if (inputSampleFormat == 3) "IEEE FP16 Bayer" else "uint16 Bayer"
+                report.appendLine("RAW 解码完成: ${fmtBytes((width.toLong() * height * 2L))} $fmtLabel 原始像素")
             } finally {
                 try { RawJxl.closeFd(fd) } catch (_: Throwable) {}
                 try { inPfd.close() } catch (_: Throwable) {}
             }
 
-            // Step 2: Optional OPPO reverse denoise (--restore direction)
+            // Step 2: Optional OPPO reverse denoise (--restore direction; supports both uint16 and FP16 JPEG XL DNGs)
             if (task.config.enableRestore && payloadForRestore != null) {
                 ensureNotCancelled(isCancelled)
                 reporter.onProgress("还原原始噪点", 24, 10f, "校验数据完整性")
                 val restoreStart = System.currentTimeMillis()
-                val rr = RawJxl.oppoRestore(workingPixels, width, height, payloadForRestore!!)
+                val rr = if (inputSampleFormat == 3) {
+                    RawJxl.oppoRestoreFp16(workingPixels, width, height, payloadForRestore!!)
+                } else {
+                    RawJxl.oppoRestore(workingPixels, width, height, payloadForRestore!!)
+                }
                 workingPixels = rr.originalBayer // old clean array eligible for GC
                 restoreDone = true
                 restoreSha = rr.sha256Hex
                 val dt = (System.currentTimeMillis() - restoreStart) / 1000.0
-                report.appendLine("还原原始噪点: 成功 (${String.format(Locale.US, "%.2f", dt)} s)，恢复原始 Bayer；orig_sha SHA-256 校验通过: $restoreSha")
+                val srcKind = if (inputSampleFormat == 3) "FP16 无损 JPEG XL" else "16 位整数"
+                report.appendLine("还原原始噪点 ($srcKind → 原始 uint16 Bayer): 成功 (${String.format(Locale.US, "%.2f", dt)} s)；orig_sha SHA-256 校验通过: $restoreSha")
                 check(rr.originalBayer.size == width * height) { "restore output pixel count mismatch" }
                 if (!task.config.keepPrivateData) {
                     notes.add(PipelineNote("已还原为原始 Bayer，且已按你的设置移除 DNGPrivateData 恢复载荷", false))
@@ -165,12 +174,9 @@ object DngPipeline {
 
             ensureNotCancelled(isCancelled)
 
-            // Step 2.5: Forward reversible denoise (backend v3) + consistent tag 50740 payload pairing.
-            // - Fresh CFA Bayer (not --restore'd): run OPPO forward reversible denoise (forceBranch=0 auto profile,
-            //   internal orig_sha self-verification ON). clean + payload recovers orig bit-for-bit via oppoRestore.
-            // - Explicit --restore to original noisy orig: keep orig pixels in JPEG XL and write a self-consistent mode=0
-            //   identity payload (instead of the old clean->orig payload which mismatched stored orig pixels).
+            // Step 2.5: Forward reversible denoise (cross-device auto noise-field + RGB fit + default FP16 shadow precision)
             var effectivePrivate: ByteArray? = null
+            var outputIsFp16 = false
             if (restoreDone) {
                 if (task.config.keepPrivateData) {
                     ensureNotCancelled(isCancelled)
@@ -188,39 +194,59 @@ object DngPipeline {
                 }
             } else if (photometricRaw == 32803 || findTag(rawTagsList(tagBundle), 33422) != null) {
                 ensureNotCancelled(isCancelled)
-                reporter.onProgress("可逆去噪处理", 27, 5f, "自动匹配机型参数")
+                reporter.onProgress("可逆去噪处理", 27, 5f, "跨机型反演 · FP16 暗部精度")
                 val denOpts = buildDenoiseOptionsFromTags(tagBundle)
                 val denStart = System.currentTimeMillis()
-                val den = try {
-                    RawJxl.oppoDenoise(workingPixels, width, height, denOpts)
+                var denInfo: RawJxl.DenoiseInfo? = null
+                var denPayload: ByteArray? = null
+                try {
+                    val denFp = RawJxl.oppoDenoiseFp16(workingPixels, width, height, denOpts)
+                    workingPixels = denFp.pixels
+                    outputIsFp16 = denFp.isFp16
+                    denPayload = denFp.payload
+                    denInfo = denFp.info
                 } catch (e: Exception) {
                     notes.add(PipelineNote("正向可逆降噪异常（${e.message}），已安全回退为原始 Bayer 直接 JPEG XL 数学无损压缩", true))
-                    null
+                    outputIsFp16 = false
+                    denInfo = null
+                    denPayload = null
                 }
                 val dt = (System.currentTimeMillis() - denStart) / 1000.0
-                if (den != null) {
-                    workingPixels = den.clean
+                if (denInfo != null) {
                     val reasonNames = mapOf(
-                        0 to "模型命中", 1 to "尺寸不符", 2 to "非支持机型或焦距", 3 to "黑电平模型不匹配",
-                        4 to "相位预检未过", 5 to "低相关 corr<0.08", 6 to "profile未命中", 7 to "自验保护回退",
+                        0 to "模型命中", 1 to "尺寸不符", 2 to "非支持机型", 3 to "黑电平模型不匹配",
+                        4 to "相位预检未过", 5 to "低相关 corr<0.08", 6 to "跨机型 RGB 拟合未通过留出校验", 7 to "自验保护回退",
                     )
-                    val modeDesc = when (den.info.mode) {
-                        1 -> "profile 模型降噪"
-                        2 -> "field 相位模型降噪"
-                        else -> "无损直通 clean==orig"
+                    val sinNames = mapOf(0 to "IEEE32", 1 to "Adreno840", 2 to "Mali", 3 to "X7U-Adreno750")
+                    val sinName = sinNames[denInfo.sinId] ?: "sin#${denInfo.sinId}"
+                    val modeDesc = when {
+                        denInfo.mode == 1 && denInfo.profileTag == "frame_rgb" -> "跨机型本帧拟合去噪 ($sinName)"
+                        denInfo.mode == 1 -> "预设模型去噪 ($sinName)"
+                        denInfo.mode == 2 -> "field 相位模型降噪 ($sinName)"
+                        else -> "仅压缩，未执行降噪"
                     }
-                    val denLine = "正向可逆降噪: mode=${den.info.mode} ($modeDesc)，gen=${den.info.gen} profile=${den.info.profileTag}，" +
-                        "shift=${String.format(Locale.US, "%.2f", den.info.shift)} corr=${String.format(Locale.US, "%.4f", den.info.correlation)}，" +
-                        "fallbackReason=${den.info.fallbackReason} (${reasonNames[den.info.fallbackReason] ?: "其他"})，" +
-                        "耗时 ${String.format(Locale.US, "%.2f", dt)} s（含库内逐 bit 还原自验），载荷 ${fmtBytes(den.info.payloadSize)}，改动像素 ${den.info.diffPixels}"
+                    val payloadFmtDesc = if (outputIsFp16) "RMAXFP16 两阶段紧凑载荷" else "RMAXBAY2 载荷"
+                    val denLine = "正向可逆降噪: mode=${denInfo.mode} ($modeDesc)，gen=${denInfo.gen} profile=${denInfo.profileTag}，" +
+                        "sin=$sinName shift=${String.format(Locale.US, "%.2f", denInfo.shift)} corr=${String.format(Locale.US, "%.4f", denInfo.correlation)}，" +
+                        "fallbackReason=${denInfo.fallbackReason} (${reasonNames[denInfo.fallbackReason] ?: "其他"})，" +
+                        "耗时 ${String.format(Locale.US, "%.2f", dt)} s（含库内逐 bit 还原自验），$payloadFmtDesc ${fmtBytes(denInfo.payloadSize)}，改动像素 ${denInfo.diffPixels}"
                     report.appendLine(denLine)
+                    if (denInfo.mode == 0) {
+                        notes.add(PipelineNote("仅压缩，未执行降噪（${reasonNames[denInfo.fallbackReason] ?: "未命中噪声模型"}）", true))
+                    } else if (!outputIsFp16) {
+                        notes.add(PipelineNote("本次降噪模式未产生亚整数暗部数据，已自动使用 16 位整数无损 JPEG XL 输出", false))
+                    }
                     if (task.config.keepPrivateData) {
-                        effectivePrivate = den.payload
-                        report.appendLine("可逆边界说明: JPEG XL -d 0 对降噪后 clean 严格数学无损（官方 djxl 解码误差为 0）；传感器原始噪声 orig 通过 clean + tag 50740 载荷由 oppoRestore 逐 bit 还原")
+                        effectivePrivate = denPayload
+                        if (outputIsFp16) {
+                            report.appendLine("可逆边界说明: JPEG XL -d 0 对 FP16 暗部精细化样本严格无损；传感器原始噪声 orig 通过 FP16 样本 + tag 50740 RMAXFP16 紧凑载荷由 oppoRestoreFp16 逐 bit 还原")
+                        } else {
+                            report.appendLine("可逆边界说明: JPEG XL -d 0 对降噪后 clean 严格数学无损（官方 djxl 解码误差为 0）；传感器原始噪声 orig 通过 clean + tag 50740 载荷由 oppoRestore 逐 bit 还原")
+                        }
                     } else {
                         effectivePrivate = null
-                        if (den.info.mode != 0) {
-                            notes.add(PipelineNote("keepPrivateData=false 已按设置不写入降噪恢复载荷：输出为降噪后 clean 的无损 JPEG XL，但不再附带恢复原始传感器噪声的载荷", true))
+                        if (denInfo.mode != 0) {
+                            notes.add(PipelineNote("keepPrivateData=false 已按设置不写入降噪恢复载荷：输出为降噪后无损 JPEG XL，但不再附带恢复原始传感器噪声的载荷", true))
                         }
                     }
                 } else {
@@ -231,7 +257,13 @@ object DngPipeline {
             }
 
             // Step 3: Build preview IFD & GainMap JPEG XL per preview mode
-            val rawTags = tagBundle?.raw ?: emptyArray()
+            var rawTags = tagBundle?.raw ?: emptyArray()
+            if (restoreDone && inputSampleFormat == 3) {
+                val fixedRaw = rawTags.filter { it.tag != 339 && it.tag != 50717 }.toMutableList()
+                val wlBytes = java.nio.ByteBuffer.allocate(4).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(65535).array()
+                fixedRaw.add(RawJxl.Tag(50717, 4, wlBytes))
+                rawTags = fixedRaw.toTypedArray()
+            }
             val exifTags = tagBundle?.exif ?: emptyArray()
             val baseIfd0Tags = tagBundle?.ifd0 ?: emptyArray()
 
@@ -503,12 +535,20 @@ object DngPipeline {
             previewExtraTags = emptyArray()
 
             outFileToCleanup = outFile
-            RawJxl.writeDngPath(opts, workingPixels, width, outFile.absolutePath)
+            if (outputIsFp16) {
+                RawJxl.writeDngFp16Path(opts, workingPixels, width, outFile.absolutePath)
+            } else {
+                RawJxl.writeDngPath(opts, workingPixels, width, outFile.absolutePath)
+            }
             workingPixels = ShortArray(0) // release 100 MB ShortArray reference before post-checks
             System.gc()
 
             val writeSec = (System.currentTimeMillis() - writeStart) / 1000.0
-            report.appendLine("核心 JPEG XL DNG 封装完成: ${fmtBytes(outFile.length())}，耗时 ${String.format(Locale.US, "%.2f", writeSec)} s；v7-fast 内部 effort=$rawJxlEffort, groupShift=2, RIF=$rif, CIF=$cif, JXLDistance=0, NewRawImageDigest 已写入")
+            if (outputIsFp16) {
+                report.appendLine("核心 FP16 无损 JPEG XL DNG 封装完成: ${fmtBytes(outFile.length())}，耗时 ${String.format(Locale.US, "%.2f", writeSec)} s；SampleFormat=3 (IEEE FP16), WhiteLevel=1, v7-fast FP16 内部 effort=$rawJxlEffort, groupShift=2, RIF=$rif, CIF=$cif, JXLDistance=0, NewRawImageDigest 已写入")
+            } else {
+                report.appendLine("核心 JPEG XL DNG 封装完成: ${fmtBytes(outFile.length())}，耗时 ${String.format(Locale.US, "%.2f", writeSec)} s；v7-fast 内部 effort=$rawJxlEffort, groupShift=2, RIF=$rif, CIF=$cif, JXLDistance=0, NewRawImageDigest 已写入")
+            }
             reporter.onProgress("校验输出文件", 88, 50f, "")
 
             // Step 4: Append GainMap JPEG XL SubIFD if needed & verify container

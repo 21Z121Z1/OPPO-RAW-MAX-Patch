@@ -22,13 +22,13 @@ enum class PreviewMode(val label: String, val shortLabel: String, val fileTag: S
 
     companion object {
         fun fromNameOrDefault(name: String?): PreviewMode =
-            entries.firstOrNull { it.name == name } ?: JXL_LOSSLESS
+            entries.firstOrNull { it.name == name } ?: KEEP_ORIGINAL
     }
 }
 
 data class ProcessConfig(
     val enableRestore: Boolean = false,
-    val previewMode: PreviewMode = PreviewMode.JXL_LOSSLESS,
+    val previewMode: PreviewMode = PreviewMode.KEEP_ORIGINAL,
     val encodeGainMapToJxl: Boolean = true,
     val keepPrivateData: Boolean = true,
     val effort: Int = 1,

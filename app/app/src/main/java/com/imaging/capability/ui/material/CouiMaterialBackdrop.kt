@@ -906,6 +906,8 @@ internal const val COUI_METABALL_BRIDGE_AGSL = """
     uniform float4 uMidColor;
     uniform float4 uBotColor;
     uniform float uAlphaScale;
+    uniform float2 uGyroTilt;
+    uniform float uGyroEnergy;
 
     float sdSmoothStadium(float2 ap, float2 b, float r) {
         float L = b.x - r;
@@ -1043,13 +1045,57 @@ internal const val COUI_METABALL_BRIDGE_AGSL = """
         float aNear = uTopColor.a * topW * nearBevel;
         float aFar  = uBotColor.a * botW * farBevel;
         float aMid  = uMidColor.a * midW * nearBevel;
+        float aBase = aNear + aFar + aMid;
+        float wBaseSum = max(aBase, 1e-4);
+        float3 baseRgb = (uTopColor.rgb * aNear + uBotColor.rgb * aFar + uMidColor.rgb * aMid) / wBaseSum;
+        float aFinal = aBase;
+        float3 rgb = baseRgb;
+        if (uGyroEnergy > 0.002) {
+            float lLen = length(uGyroTilt);
+            float dirConf = smoothstep(0.06, 0.26, lLen);
+            float effEnergy = uGyroEnergy * dirConf;
+            if (effEnergy > 0.002) {
+                float eps = 1.0;
+                float dX = smin(sdShape(p1 + float2(eps, 0.0), uHalf1, uRad1), sdShape(p2 + float2(eps, 0.0), uHalf2, uRad2), uSmoothK);
+                float dY = smin(sdShape(p1 + float2(0.0, eps), uHalf1, uRad1), sdShape(p2 + float2(0.0, eps), uHalf2, uRad2), uSmoothK);
+                float2 g = float2(dX - dUnion, dY - dUnion);
+                float2 n2 = g / max(length(g), 1e-4);
+                // Perspective-curved effective normal so highlights glide visibly across flat pill
+                // edges while staying exact on circular buttons.
+                float2 pN1 = p1 / max(max(uHalf1.x, uHalf1.y), 1.0);
+                float2 pN2 = p2 / max(max(uHalf2.x, uHalf2.y), 1.0);
+                float2 nCurved = n2 + mix(pN2, pN1, blendH) * 0.42;
+                float2 nEff = nCurved / max(length(nCurved), 1e-4);
+                float2 lightDir = uGyroTilt / max(lLen, 1e-4);
+                float ndl = dot(nEff, lightDir);
+                float posDot = max(ndl, 0.0);
+                float negDot = max(-ndl, 0.0);
+                float p2Spec = posDot * posDot;
+                float wPrimary = 0.80 * (p2Spec * p2Spec * p2Spec) + 0.20 * (p2Spec * posDot);
+                float n2Spec = negDot * negDot;
+                float wOpposite = 0.78 * (n2Spec * n2Spec * negDot) + 0.22 * n2Spec;
+                float wSide = clamp(1.0 - wPrimary - wOpposite, 0.0, 1.0);
+                // Peak-aligned with ColorOS native rim: gyro steers top/bottom optical poles around
+                // the perimeter without ever exceeding native uTopColor.a / uBotColor.a.
+                float aGyroNear = uTopColor.a * wPrimary * nearBevel;
+                float aGyroFar  = uBotColor.a * wOpposite * farBevel;
+                float aGyroMid  = uMidColor.a * wSide * nearBevel;
+                float aGyro = aGyroNear + aGyroFar + aGyroMid;
+                aFinal = mix(aBase, aGyro, effEnergy);
+                float lipT = clamp(1.0 - (-dUnion / max(nearOuter, 1.0)), 0.0, 1.0);
+                float3 coolLip = float3(0.95, 0.98, 1.0);
+                float3 warmCore = float3(1.0, 0.99, 0.97);
+                float3 specTint = mix(warmCore, coolLip, smoothstep(0.35, 0.92, lipT));
+                float wGyroSum = max(aGyro, 1e-4);
+                float3 gyroRgb = (uTopColor.rgb * aGyroNear + uBotColor.rgb * aGyroFar + uMidColor.rgb * aGyroMid) / wGyroSum;
+                gyroRgb *= mix(float3(1.0), specTint, max(wPrimary, wOpposite) * 0.55);
+                rgb = mix(baseRgb, gyroRgb, effEnergy);
+            }
+        }
         float modeMask = (uMode > 1.5) ? smoothstep(-2.0, 1.5, dSep) : 1.0;
-        float a = clamp(aNear + aFar + aMid, 0.0, 1.0) * shapeMask * modeMask * uAlphaScale;
+        float a = clamp(aFinal, 0.0, 1.0) * shapeMask * modeMask * uAlphaScale;
         if (a <= 0.001) return half4(0.0);
         a = clamp(a + dither(coord), 0.0, 1.0);
-
-        float wSum = max(aNear + aFar + aMid, 1e-4);
-        float3 rgb = (uTopColor.rgb * aNear + uBotColor.rgb * aFar + uMidColor.rgb * aMid) / wSum;
         return half4(half3(rgb * a), half(a));
     }
 """
@@ -1105,6 +1151,8 @@ internal class MetaballBridgeDrawer {
         setCol("uMidColor", midArgb)
         setCol("uBotColor", botArgb)
         s.setFloatUniform("uAlphaScale", alphaScale.coerceIn(0f, 1f))
+        s.setFloatUniform("uGyroTilt", LiquidGlassGyroLight.tiltX, LiquidGlassGyroLight.tiltY)
+        s.setFloatUniform("uGyroEnergy", LiquidGlassGyroLight.energy)
         paint.shader = s
         val pad = smoothKPx * 0.35f + 2f
         canvas.drawRect(
@@ -1387,6 +1435,8 @@ internal const val COUI_BEVEL_RIM_AGSL = """
     uniform float4 uMidColor;
     uniform float4 uBotColor;
     uniform float uAlphaScale;
+    uniform float2 uGyroTilt;
+    uniform float uGyroEnergy;
 
     float sdSmoothStadium(float2 ap, float2 b, float r) {
         float L = b.x - r;
@@ -1514,12 +1564,55 @@ internal const val COUI_BEVEL_RIM_AGSL = """
         float aNear = uTopColor.a * topW * nearBevel;
         float aFar  = uBotColor.a * botW * farBevel;
         float aMid  = uMidColor.a * midW * nearBevel;
-        float a = clamp(aNear + aFar + aMid, 0.0, 1.0) * shapeMask * uAlphaScale;
+        float aBase = aNear + aFar + aMid;
+        float wBaseSum = max(aBase, 1e-4);
+        float3 baseRgb = (uTopColor.rgb * aNear + uBotColor.rgb * aFar + uMidColor.rgb * aMid) / wBaseSum;
+        float aFinal = aBase;
+        float3 rgb = baseRgb;
+        if (uGyroEnergy > 0.002) {
+            float lLen = length(uGyroTilt);
+            float dirConf = smoothstep(0.06, 0.26, lLen);
+            float effEnergy = uGyroEnergy * dirConf;
+            if (effEnergy > 0.002) {
+                float eps = 1.0;
+                float dX = sdSuperRoundBox(p + float2(eps, 0.0), uHalfSize, uRadius);
+                float dY = sdSuperRoundBox(p + float2(0.0, eps), uHalfSize, uRadius);
+                float2 g = float2(dX - d, dY - d);
+                float2 n2 = g / max(length(g), 1e-4);
+                // Perspective-curved effective normal so highlights glide visibly across flat card
+                // and capsule edges while staying exact on circular buttons.
+                float2 pNorm = p / max(max(uHalfSize.x, uHalfSize.y), 1.0);
+                float2 nCurved = n2 + pNorm * 0.42;
+                float2 nEff = nCurved / max(length(nCurved), 1e-4);
+                float2 lightDir = uGyroTilt / max(lLen, 1e-4);
+                float ndl = dot(nEff, lightDir);
+                float posDot = max(ndl, 0.0);
+                float negDot = max(-ndl, 0.0);
+                float p2Spec = posDot * posDot;
+                float wPrimary = 0.80 * (p2Spec * p2Spec * p2Spec) + 0.20 * (p2Spec * posDot);
+                float n2Spec = negDot * negDot;
+                float wOpposite = 0.78 * (n2Spec * n2Spec * negDot) + 0.22 * n2Spec;
+                float wSide = clamp(1.0 - wPrimary - wOpposite, 0.0, 1.0);
+                // Peak-aligned with ColorOS native rim: gyro steers top/bottom optical poles around
+                // the perimeter without ever exceeding native uTopColor.a / uBotColor.a.
+                float aGyroNear = uTopColor.a * wPrimary * nearBevel;
+                float aGyroFar  = uBotColor.a * wOpposite * farBevel;
+                float aGyroMid  = uMidColor.a * wSide * nearBevel;
+                float aGyro = aGyroNear + aGyroFar + aGyroMid;
+                aFinal = mix(aBase, aGyro, effEnergy);
+                float lipT = clamp(1.0 - (-d / max(nearOuter, 1.0)), 0.0, 1.0);
+                float3 coolLip = float3(0.95, 0.98, 1.0);
+                float3 warmCore = float3(1.0, 0.99, 0.97);
+                float3 specTint = mix(warmCore, coolLip, smoothstep(0.35, 0.92, lipT));
+                float wGyroSum = max(aGyro, 1e-4);
+                float3 gyroRgb = (uTopColor.rgb * aGyroNear + uBotColor.rgb * aGyroFar + uMidColor.rgb * aGyroMid) / wGyroSum;
+                gyroRgb *= mix(float3(1.0), specTint, max(wPrimary, wOpposite) * 0.55);
+                rgb = mix(baseRgb, gyroRgb, effEnergy);
+            }
+        }
+        float a = clamp(aFinal, 0.0, 1.0) * shapeMask * uAlphaScale;
         if (a <= 0.001) return half4(0.0);
         a = clamp(a + dither(coord), 0.0, 1.0);
-
-        float wSum = max(aNear + aFar + aMid, 1e-4);
-        float3 rgb = (uTopColor.rgb * aNear + uBotColor.rgb * aFar + uMidColor.rgb * aMid) / wSum;
         return half4(half3(rgb * a), half(a));
     }
 """
@@ -1561,6 +1654,8 @@ internal class BevelRimDrawer {
         s.setFloatUniform("uMidColor", midColor.red, midColor.green, midColor.blue, midColor.alpha)
         s.setFloatUniform("uBotColor", botColor.red, botColor.green, botColor.blue, botColor.alpha)
         s.setFloatUniform("uAlphaScale", alphaScale.coerceIn(0f, 1f))
+        s.setFloatUniform("uGyroTilt", LiquidGlassGyroLight.tiltX, LiquidGlassGyroLight.tiltY)
+        s.setFloatUniform("uGyroEnergy", LiquidGlassGyroLight.energy)
         paint.shader = s
         canvas.drawRect(left - 1.5f, top - 1.5f, right + 1.5f, bottom + 1.5f, paint)
         return true
@@ -1784,6 +1879,8 @@ internal fun CouiLocalGlassLayer(
 
         // 4. Unscaled ColorOS 17 "凝光" optical glass rim (optional when rendered in a top overlay).
         if (!drawRim) return@Canvas
+        // Subscribe to gyro specular ticks strictly inside Draw phase (0 recompositions, 0 idle draws).
+        LiquidGlassGyroLight.composeFrameTick.intValue
         val openRimFade = if (fadeRimWithOpen) smoothStep(0.06f, 0.38f, f.open) else 1f
         val rimAlpha = surfAlpha * fullFade * openRimFade
         if (rimAlpha <= 0.004f) return@Canvas
@@ -1831,6 +1928,7 @@ internal fun CouiLocalGlassRimLayer(
     val rimBot = remember(spec) { Color(spec.rimBotArgb) }
 
     Canvas(modifier = modifier.fillMaxSize()) {
+        LiquidGlassGyroLight.composeFrameTick.intValue
         val f = frameProvider() ?: return@Canvas
         if (f.open <= 0f || f.open >= skipWhenOpenAbove) return@Canvas
         val surfAlpha = if (applySourceScale) {

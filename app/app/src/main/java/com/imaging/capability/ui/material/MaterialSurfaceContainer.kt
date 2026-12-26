@@ -753,7 +753,13 @@ open class MaterialSurfaceContainer(
         foreground = null
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (useDualPoleOpticalRim) LiquidGlassGyroLight.registerView(this)
+    }
+
     override fun onDetachedFromWindow() {
+        if (useDualPoleOpticalRim) LiquidGlassGyroLight.unregisterView(this)
         abortActiveGesture()
         super.onDetachedFromWindow()
     }

@@ -196,6 +196,7 @@ internal fun GalleryPickerOverlay(
     centerCapsule: () -> Rect? = { null },
     onSource: (alpha: Float, scale: Float) -> Unit,
     onOpenProgress: (Float) -> Unit = {},
+    onBlurProgress: (Float) -> Unit = {},
     mainBackdropLayer: GraphicsLayer? = null,
     backdrop: Bitmap?,
     onDeliver: (List<Uri>) -> Unit,
@@ -216,6 +217,7 @@ internal fun GalleryPickerOverlay(
 
     val latestOnSource by rememberUpdatedState(onSource)
     val latestOnOpenProgress by rememberUpdatedState(onOpenProgress)
+    val latestOnBlurProgress by rememberUpdatedState(onBlurProgress)
     val latestClosed by rememberUpdatedState(onClosed)
     val latestOrigin by rememberUpdatedState(origin)
     val latestCapsule by rememberUpdatedState(centerCapsule)
@@ -316,7 +318,7 @@ internal fun GalleryPickerOverlay(
         if (rect != null && !rect.isEmpty && Rect.intersects(rect, bounds)) {
             return SurfaceFrame.of(rect, minOf(rect.width(), rect.height()) / 2f, 0f)
         }
-        return expanded().copy(open = 0f)
+        return expanded().copy(open = 0f, blur = 0f)
     }
 
     fun boundaryErrPx(f: SurfaceFrame): Float {
@@ -329,6 +331,7 @@ internal fun GalleryPickerOverlay(
             render = { f ->
                 frame.value = f
                 latestOnOpenProgress(f.open)
+                latestOnBlurProgress(f.blur)
                 // Strictly binary sub-pixel handoff keyed to outer edge + corner error (<= 0.30 dp)
                 // so the resting frosted "+" circle and morphing glass droplet swap seamlessly.
                 latestOnSource(SourceHandoff.binaryRealSourceAlpha(boundaryErrPx(f), dpScale), f.sourceScale)
@@ -391,6 +394,7 @@ internal fun GalleryPickerOverlay(
             backBridge.commit = {}
             backBridge.reopenIfClosing = { false }
             latestOnOpenProgress(0f)
+            latestOnBlurProgress(0f)
             latestOnSource(1f, 1f)
         }
     }
@@ -506,7 +510,7 @@ internal fun GalleryPickerOverlay(
             AndroidView(
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer { alpha = frame.value?.open ?: 0f },
+                    .graphicsLayer { alpha = frame.value?.blur ?: 0f },
                 factory = { ctx ->
                     BackdropBlurView(ctx).apply {
                         inversePin = false
@@ -521,12 +525,11 @@ internal fun GalleryPickerOverlay(
             )
         }
 
-        // Recipe scrim, multiplied by frame.open. During closing a tap on the source rect reverses
-        // the collapse smoothly through reopenIfClosing().
+        // Recipe scrim, multiplied by frame.blur so scrim and live optical blur stay locked.
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .graphicsLayer { alpha = frame.value?.open ?: 0f }
+                .graphicsLayer { alpha = frame.value?.blur ?: 0f }
                 .background(Color(recipe.scrimColor))
                 .pointerInput(closing.value) {
                     detectTapGestures { offset ->
@@ -1156,6 +1159,16 @@ private fun buildPickerTopBar(
         private val shadowDrawer = SdfDropShadowDrawer()
         private val metaballDrawer = MetaballBridgeDrawer()
         private val pairScratch = Array(2) { FloatArray(11) } // valid, l1,t1,w1,h1, l2,t2,w2,h2, smoothK, darkFrac
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            com.imaging.capability.ui.material.LiquidGlassGyroLight.registerView(this)
+        }
+
+        override fun onDetachedFromWindow() {
+            com.imaging.capability.ui.material.LiquidGlassGyroLight.unregisterView(this)
+            super.onDetachedFromWindow()
+        }
 
         private fun preparePair(
             slot: Int,

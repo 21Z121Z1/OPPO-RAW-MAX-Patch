@@ -1089,6 +1089,7 @@ struct Image {
     int W = 0, H = 0;
     int C = 1;
     int bit_depth = 8;
+    bool is_fp16 = false;
     std::vector<std::vector<int32_t>> ch;
     std::vector<uint16_t> owned_u16;    // optional owned 16-bit single-channel buffer (CLI / CFA interleave)
     const uint16_t* u16_gray = nullptr; // optional zero-copy 16-bit single-channel input
@@ -7015,12 +7016,18 @@ encode_local_group(g);
     // ImageMetadata
     out.write(1, 0); // all_default = 0
     out.write(1, 0); // extra_fields = 0
-    out.write(1, 0); // floating_point_sample = 0
-    if (img.bit_depth == 8) {
-        out.write(2, 0);
+    if (img.is_fp16) {
+        out.write(1, 1); // floating_point_sample = 1
+        out.write(2, 1); // bits_per_sample = 16 (u32(32, 16, 24, 1+u(6)))
+        out.write(4, 4); // exp_bits_per_sample = 1 + 4 = 5 (IEEE-754 binary16)
     } else {
-        out.write(2, 3);
-        out.write(6, uint64_t(img.bit_depth - 1));
+        out.write(1, 0); // floating_point_sample = 0
+        if (img.bit_depth == 8) {
+            out.write(2, 0);
+        } else {
+            out.write(2, 3);
+            out.write(6, uint64_t(img.bit_depth - 1));
+        }
     }
     out.write(1, 0); // modular_16bit_buffers = 0 (32-bit safe for 16-bit + RCT)
     int num_ec = (img.C == 4) ? 1 : 0;
@@ -7126,6 +7133,43 @@ int jxl_max_encode_u16_gray_ex(
             img.u16_gray = img.owned_u16.data();
         } else {
             img.u16_gray = pixels;
+        }
+        bool use_wp = (effort >= 2);
+        if (max_leaves <= 0) max_leaves = (effort <= 0) ? 32 : (effort == 1 ? 128 : (effort == 2 ? 300 : 450));
+        if (max_leaves > 1024) max_leaves = 1024;
+        std::vector<uint8_t> jxl = encode_jxl(std::move(img), max_leaves, group_shift, use_wp, 0, use_metal != 0, effort);
+        uint8_t* buf = static_cast<uint8_t*>(std::malloc(jxl.size()));
+        if (!buf) return -2;
+        std::memcpy(buf, jxl.data(), jxl.size());
+        *out_data = buf;
+        *out_size = jxl.size();
+        return 0;
+    } catch (...) {
+        return -3;
+    }
+}
+
+int jxl_max_encode_fp16_gray_ex(
+    const uint16_t* fp16_bits, int width, int height,
+    int max_leaves, int group_shift, int use_metal,
+    int effort, int cfa_interleave,
+    uint8_t** out_data, size_t* out_size)
+{
+    if (!fp16_bits || width <= 0 || height <= 0 || !out_data || !out_size) return -1;
+    *out_data = nullptr;
+    *out_size = 0;
+    try {
+        Image img;
+        img.W = width;
+        img.H = height;
+        img.C = 1;
+        img.bit_depth = 16;
+        img.is_fp16 = true;
+        if (cfa_interleave && (width % 2 == 0) && (height % 2 == 0)) {
+            img.owned_u16 = pack_cfa_2x2_u16(fp16_bits, width, height);
+            img.u16_gray = img.owned_u16.data();
+        } else {
+            img.u16_gray = fp16_bits;
         }
         bool use_wp = (effort >= 2);
         if (max_leaves <= 0) max_leaves = (effort <= 0) ? 32 : (effort == 1 ? 128 : (effort == 2 ? 300 : 450));

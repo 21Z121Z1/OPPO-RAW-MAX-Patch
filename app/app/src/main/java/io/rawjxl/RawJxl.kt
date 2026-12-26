@@ -89,6 +89,7 @@ class RawJxl private constructor() {
         val hasPrivateData: Boolean,
         val hasNewRawDigest: Boolean,
         val hasLinearizationTable: Boolean,
+        val sampleFormat: Int = 1,
     )
 
     data class OwnedPreview(
@@ -107,6 +108,8 @@ class RawJxl private constructor() {
     )
 
     data class RawImage(val width: Int, val height: Int, val pixels: ShortArray)
+
+    data class RawImageEx(val width: Int, val height: Int, val sampleFormat: Int, val pixels: ShortArray)
 
     data class RestoreResult(val originalBayer: ShortArray, val sha256Hex: String)
 
@@ -152,6 +155,14 @@ class RawJxl private constructor() {
 
     /** Result of forward denoise: denoised Bayer [clean] plus RMAXBAY2 [payload] (with RawMaxCompact\0 owner prefix). */
     data class DenoiseResult(val clean: ShortArray, val payload: ByteArray, val info: DenoiseInfo)
+
+    /** Result of high-quality FP16 forward denoise: IEEE-754 binary16 [pixels] when [isFp16] is true, else uint16. */
+    data class DenoiseFp16Result(
+        val pixels: ShortArray,
+        val isFp16: Boolean,
+        val payload: ByteArray,
+        val info: DenoiseInfo,
+    )
 
     /** Options for one-step OPPO denoise + JXL -d 0 repack (maps to rawjxl_oppo_dng_options). */
     data class OppoDngOptions(
@@ -209,6 +220,12 @@ class RawJxl private constructor() {
         /** Write JXL DNG 1.7.1 to a filesystem path, opening and closing the file internally. */
         @JvmStatic external fun writeDngPath(opts: WriteOptions, pixels: ShortArray, stridePixels: Int, path: String)
 
+        /** Write FP16 lossless JXL DNG 1.7.1 (SampleFormat=3, BitsPerSample=16, WhiteLevel=1) to fd. */
+        @JvmStatic external fun writeDngFp16Fd(opts: WriteOptions, fp16Bits: ShortArray, stridePixels: Int, outFd: Int)
+
+        /** Write FP16 lossless JXL DNG 1.7.1 to a filesystem path. */
+        @JvmStatic external fun writeDngFp16Path(opts: WriteOptions, fp16Bits: ShortArray, stridePixels: Int, path: String)
+
         /**
          * Repack an existing LJPEG-92 (Compression=7) or uncompressed (Compression=1) DNG to JXL DNG 1.7.1.
          * Input already JXL returns UNSUPPORTED (-7) by design (core omits JXL decoder to stay tiny).
@@ -226,6 +243,9 @@ class RawJxl private constructor() {
         /** Decode RAW from a Compression=1 or Compression=7 (LJPEG) DNG. JXL input returns UNSUPPORTED by design. */
         @JvmStatic external fun readRawU16Fd(fd: Int): RawImage
 
+        /** Decode RAW from Compression=1, 7 (LJPEG-92), or 52546 (lossless JXL uint16 or FP16). */
+        @JvmStatic external fun readRawAnyFd(fd: Int): RawImageEx
+
         @JvmStatic external fun extractPreviewsFd(fd: Int): Array<OwnedPreview>
         @JvmStatic external fun extractPreviewsPath(path: String): Array<OwnedPreview>
 
@@ -240,6 +260,9 @@ class RawJxl private constructor() {
          */
         @JvmStatic external fun oppoRestore(clean: ShortArray, width: Int, height: Int, payload: ByteArray): RestoreResult
 
+        /** Bit-exact OPPO recovery from IEEE-754 binary16 FP16 Bayer + RMAXFP16 or RMAXBAY2 payload. */
+        @JvmStatic external fun oppoRestoreFp16(fp16Bits: ShortArray, width: Int, height: Int, payload: ByteArray): RestoreResult
+
         /**
          * Forward OPPO reversible denoise on logical Bayer pixels: orig -> clean + RMAXBAY2 payload.
          * Self-verifies orig recovery unless [DenoiseOptions.skipSelfVerify] is true; on failure or model miss
@@ -247,6 +270,13 @@ class RawJxl private constructor() {
          * restore(clean, payload) == orig bit-for-bit. Caller retains ownership of returned arrays (JVM GC).
          */
         @JvmStatic external fun oppoDenoise(orig: ShortArray, width: Int, height: Int, opts: DenoiseOptions): DenoiseResult
+
+        /**
+         * High-quality FP16 forward reversible denoise:
+         * Runs cross-device auto noise-field & RGB fit + shadowFloat (<32 DN) sub-integer refinement -> FP16 + compact RMAXFP16 payload.
+         * Falls back to uint16 ([DenoiseFp16Result.isFp16] == false) when passthrough (mode=0) or field fallback (mode=2).
+         */
+        @JvmStatic external fun oppoDenoiseFp16(orig: ShortArray, width: Int, height: Int, opts: DenoiseOptions): DenoiseFp16Result
 
         /**
          * One-step DNG pipeline: LJPEG/uncompressed OPPO DNG (in_fd) -> reversible OPPO denoise ->

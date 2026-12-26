@@ -867,6 +867,14 @@ object CouiBridge {
             }
             val container = object : android.widget.FrameLayout(appContext) {
                 private val bevelRimDrawer = com.imaging.capability.ui.material.BevelRimDrawer()
+                override fun onAttachedToWindow() {
+                    super.onAttachedToWindow()
+                    com.imaging.capability.ui.material.LiquidGlassGyroLight.registerView(this)
+                }
+                override fun onDetachedFromWindow() {
+                    com.imaging.capability.ui.material.LiquidGlassGyroLight.unregisterView(this)
+                    super.onDetachedFromWindow()
+                }
                 private val softPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
                     style = android.graphics.Paint.Style.STROKE
                     strokeWidth = 1.9f * dPx
@@ -1941,6 +1949,7 @@ object CouiBridge {
 
         override fun onAttachedToWindow() {
             super.onAttachedToWindow()
+            com.imaging.capability.ui.material.LiquidGlassGyroLight.registerView(this)
             post {
                 if (!isAttachedToWindow) return@post
                 ensureBottomBarDragBound()
@@ -2523,6 +2532,7 @@ object CouiBridge {
         }
 
         override fun onDetachedFromWindow() {
+            com.imaging.capability.ui.material.LiquidGlassGyroLight.unregisterView(this)
             spotAlphaAnimator?.cancel()
             spotAlphaAnimator = null
             importRotationAnim?.cancel()

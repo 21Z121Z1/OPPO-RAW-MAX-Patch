@@ -21,6 +21,7 @@ import kotlin.math.sqrt
 internal data class SurfaceFrame(
     val cx: Float, val cy: Float, val width: Float, val height: Float,
     val corner: Float, val open: Float, val sourceScale: Float = 1f,
+    val blur: Float = open,
 ) {
     fun rect() = Rect((cx - width / 2).roundToInt(), (cy - height / 2).roundToInt(),
         (cx + width / 2).roundToInt(), (cy + height / 2).roundToInt())
@@ -256,7 +257,14 @@ internal fun previewFrame(
     // A new grab can occur during the source's landing pulse. Ease its pressure away with
     // progress so a reversal to zero restores the exact scale under the finger.
     val scale = start.sourceScale + (1f - start.sourceScale) * smoothStep(0f, .20f, progress)
-    return SurfaceFrame(start.cx + x, start.cy + y, w, h, corner, start.open * (1f - .13f * amount), scale)
+    // Per-surface background optical blur sharpens smoothly from start.blur down to 0.36x
+    // (~28px -> ~10px @ 3.5x) in lockstep with finger pull, while ramping dx with `pull` so
+    // an initial progress event carrying a synthetic touch delta never causes a 1-frame cliff.
+    val pullP = (abs(dx) / (screenWidth * .28f).coerceAtLeast(1f)).coerceIn(0f, 1f)
+    val blurDrag = max(progress, pullP * pull)
+    val blurFactor = 1f - .64f * smoothStep(0f, 1f, blurDrag)
+    val blur = (start.blur * blurFactor).coerceIn(0f, 1f)
+    return SurfaceFrame(start.cx + x, start.cy + y, w, h, corner, start.open * (1f - .13f * amount), scale, blur)
 }
 
 /**
@@ -386,6 +394,7 @@ internal class SurfacePath(
     private val velocity: FloatArray, private val density: Float,
     private val screenWidth: Float = 0f, private val screenHeight: Float = 0f,
     private val viewportPortrait: Boolean? = null,
+    private val blurVelocity: Float = 0f,
 ) {
     private val closing = to.open == 0f
     private val returnMix: Double =
@@ -431,7 +440,21 @@ internal class SurfacePath(
         }
     }
 
-    /** Real settling time from the slowest of the six closed-form springs, clamped to [160, 720] ms. */
+    // Dedicated 7th analytic spring for background optical blur: critically damped with non-positive
+    // initial velocity on close (so predictive-back commit or mid-cancel close NEVER swells blur
+    // upward), and velocity-preserving on cancel/reopen so blur tracks the card seamlessly.
+    private val blurSpring: AnalyticSpringAxis = when {
+        closing -> AnalyticSpringAxis(from.blur, to.blur, min(blurVelocity, 0f), 1.0f, closingOmega(5).toFloat())
+        returning -> {
+            val mix = returnMix
+            val zeta = (.88 + (.92 - .88) * mix).toFloat()
+            val omega = (openingOmega(5) + (24.0 - openingOmega(5)) * mix).toFloat()
+            AnalyticSpringAxis(from.blur, to.blur, blurVelocity, zeta, omega)
+        }
+        else -> AnalyticSpringAxis(from.blur, to.blur, blurVelocity, .88f, openingOmega(5).toFloat())
+    }
+
+    /** Real settling time from the slowest of the closed-form springs, clamped to [160, 720] ms. */
     val seconds: Float = measureConvergence()
 
     fun fromFrame(): SurfaceFrame = from
@@ -444,11 +467,11 @@ internal class SurfacePath(
         val openVel = .02 + (.05 - .02) * returnMix
         val step = .001
         var worst = 0.0
-        for (i in 0..5) {
-            val axis = springs[i]
+        for (i in 0..6) {
+            val axis = if (i < 6) springs[i] else blurSpring
             val target = axis.to.toDouble()
-            val pt = if (i == 5) openPos else geomPos
-            val vt = if (i == 5) openVel else geomVel
+            val pt = if (i >= 5) openPos else geomPos
+            val vt = if (i >= 5) openVel else geomVel
             var lastOut = 0.0
             var n = 0
             while (n <= 720) {
@@ -650,6 +673,8 @@ internal class SurfacePath(
         var cyf = channel(1, to.cy)
         var cf = channel(4, to.corner)
         val of = channel(5, to.open).coerceIn(0f, 1f)
+        val blurRaw = clampOpen(Tangent(blurSpring.positionAt(sec), blurSpring.velocityAt(sec)))
+        val bf = (keep * blurRaw.v + r * to.blur.toDouble()).toFloat().coerceIn(0f, 1f)
         if (screenWidth > 0f && screenHeight > 0f) {
             wf = wf.coerceIn(minOf(1f, screenWidth), screenWidth)
             hf = hf.coerceIn(minOf(1f, screenHeight), screenHeight)
@@ -658,7 +683,7 @@ internal class SurfacePath(
         }
         cf = cf.coerceIn(0f, (min(wf, hf) * .5f).coerceAtLeast(0f))
         val sf = (keep * sourceScaleAt(sec) + r * to.sourceScale.toDouble()).toFloat()
-        return SurfaceFrame(cxf, cyf, wf, hf, cf, of, sf)
+        return SurfaceFrame(cxf, cyf, wf, hf, cf, of, sf, bf)
     }
 
     fun sampleAtSeconds(sec: Float): SurfaceFrame = sample(sec / seconds)
@@ -684,6 +709,21 @@ internal class SurfacePath(
             val end = axisOf(to, i).toDouble()
             ((1.0 - r) * p.d + drDs * (end - p.v)).toFloat()
         }
+    }
+
+    /** Exact analytic derivative of [SurfaceFrame.blur] at normalized time [t] (in 1/s). */
+    fun blurVelocityAt(t: Float): Float {
+        val tc = t.coerceIn(0f, 1f)
+        if (tc >= 1f) return 0f
+        val sec = tc.toDouble() * seconds.toDouble()
+        val p = clampOpen(Tangent(blurSpring.positionAt(sec), blurSpring.velocityAt(sec)))
+        val r = smoothStep(.98f, 1f, tc).toDouble()
+        val drDt = if (tc <= .98f) 0.0 else {
+            val u = ((tc - .98f) / .02f).coerceIn(0f, 1f).toDouble()
+            6.0 * u * (1.0 - u) / .02
+        }
+        val drDs = drDt / seconds.toDouble()
+        return ((1.0 - r) * p.d + drDs * (to.blur.toDouble() - p.v)).toFloat()
     }
 }
 
@@ -718,6 +758,7 @@ internal class SourceMotion(
         settled: (Boolean) -> Unit = {},
     ) : this(render, settled, null)
     private val velocity = FloatArray(6)
+    private var blurVelocity = 0f
     private var anchor: SurfaceFrame? = null
     private var path: SurfacePath? = null
     private var impactDelivered = false
@@ -751,8 +792,9 @@ internal class SourceMotion(
     private fun present(f: SurfaceFrame, seconds: Float, input: Boolean) {
         val previous = frame
         if (previous != null && seconds > 0f) {
+            val safeSec = seconds.coerceAtLeast(.004f)
             for (i in velocity.indices) {
-                val rate = (f.axis(i) - previous.axis(i)) / seconds.coerceAtLeast(.004f)
+                val rate = (f.axis(i) - previous.axis(i)) / safeSec
                 val limit = if (i == 5) 2.5f else 1600f * density
                 velocity[i] = when {
                     seconds > .075f -> 0f
@@ -762,6 +804,12 @@ internal class SourceMotion(
                     input -> (velocity[i] * .25f + rate * .75f).coerceIn(-limit, limit)
                     else -> rate
                 }
+            }
+            val blurRate = (f.blur - previous.blur) / safeSec
+            blurVelocity = when {
+                seconds > .075f -> 0f
+                input -> (blurVelocity * .25f + blurRate * .75f).coerceIn(-3.0f, 3.0f)
+                else -> blurRate
             }
         }
         frame = f
@@ -774,6 +822,7 @@ internal class SourceMotion(
         anchor = null
         impactDelivered = false
         velocity.fill(0f)
+        blurVelocity = 0f
     }
 
     fun clearFrame() {
@@ -815,7 +864,10 @@ internal class SourceMotion(
         if (anchor != null) {
             val idle = (SystemClock.uptimeMillis() - lastInput).coerceAtLeast(0L)
             val decay = releaseVelocityDecay(idle)
-            if (decay < 1f) for (i in velocity.indices) velocity[i] *= decay
+            if (decay < 1f) {
+                for (i in velocity.indices) velocity[i] *= decay
+                blurVelocity *= decay
+            }
         }
         anchor = null
         val scheduled = running
@@ -823,8 +875,12 @@ internal class SourceMotion(
         // start the replacement with the exact derivative of the pose currently on screen instead
         // of the previous frame's backward difference. Drag releases (anchor != null) keep the
         // input EMA velocity already decayed above.
-        if (path != null) redirectVelocity(path, lastT, lastDurationScale, velocity).copyInto(velocity)
-        path = SurfacePath(start, to, velocity.copyOf(), density, screenWidth, screenHeight, viewportPortrait)
+        val prevPath = path
+        if (prevPath != null) {
+            redirectVelocity(prevPath, lastT, lastDurationScale, velocity).copyInto(velocity)
+            blurVelocity = prevPath.blurVelocityAt(lastT) / lastDurationScale.coerceAtLeast(.01f)
+        }
+        path = SurfacePath(start, to, velocity.copyOf(), density, screenWidth, screenHeight, viewportPortrait, blurVelocity)
         impactDelivered = false
         elapsed = 0f
         lastT = 0f
@@ -865,6 +921,7 @@ internal class SourceMotion(
             path = null
             impactDelivered = false
             velocity.fill(0f)
+            blurVelocity = 0f
             settled(pose.open == 1f)
         } else clock.postFrameCallback(this)
     }

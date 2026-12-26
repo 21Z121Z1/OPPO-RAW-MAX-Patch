@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "rawjxl_hash.h"
+#include "rawjxl_jxl_fp16.h"
 #include "rawjxl_ljpeg.h"
 #include "rawjxl_parallel.h"
 
@@ -31,6 +32,10 @@ int jxl_max_encode_u16_gray_ex(const uint16_t* pixels, int width, int height,
                                int max_leaves, int group_shift, int use_metal,
                                int effort, int cfa_interleave,
                                uint8_t** out_data, size_t* out_size);
+int jxl_max_encode_fp16_gray_ex(const uint16_t* fp16_bits, int width, int height,
+                                int max_leaves, int group_shift, int use_metal,
+                                int effort, int cfa_interleave,
+                                uint8_t** out_data, size_t* out_size);
 void jxl_max_free(uint8_t* ptr);
 }
 
@@ -67,13 +72,16 @@ constexpr uint16_t TAG_TILE_LENGTH = 323;
 constexpr uint16_t TAG_TILE_OFFSETS = 324;
 constexpr uint16_t TAG_TILE_BYTE_COUNTS = 325;
 constexpr uint16_t TAG_SUB_IFDS = 330;
+constexpr uint16_t TAG_SAMPLE_FORMAT = 339;
 constexpr uint16_t TAG_EXIF_IFD = 34665;
 constexpr uint16_t TAG_DNG_VERSION = 50706;
 constexpr uint16_t TAG_DNG_BACKWARD_VERSION = 50707;
 constexpr uint16_t TAG_LINEARIZATION_TABLE = 50712;
+constexpr uint16_t TAG_WHITE_LEVEL = 50717;
 constexpr uint16_t TAG_DEFAULT_CROP_ORIGIN = 50719;
 constexpr uint16_t TAG_DEFAULT_CROP_SIZE = 50720;
 constexpr uint16_t TAG_DNG_PRIVATE_DATA = 50740;
+constexpr uint16_t TAG_RAW_DATA_UNIQUE_ID = 50781;
 constexpr uint16_t TAG_ACTIVE_AREA = 50829;
 constexpr uint16_t TAG_RAW_IMAGE_DIGEST = 50972;
 constexpr uint16_t TAG_ROW_INTERLEAVE = 50975;
@@ -441,7 +449,7 @@ bool write_sink_bytes(rawjxl_sink sink, uint64_t offset, const void* data, size_
     return sink.write_at(sink.user, offset, static_cast<const uint8_t*>(data), size) == 0;
 }
 
-// ---------------- JPEG XL S-raster mapping ----------------
+// ---------------- JXL S-raster mapping ----------------
 
 struct InterleaveMapper {
     uint32_t w = 0, h = 0;
@@ -537,7 +545,7 @@ struct NormalizedWriteOpts {
         out->width = opt->width;
         out->height = opt->height;
         // Default (tile_width == 0 && tile_length == 0): Adobe dng_negative.cpp FindTileSize(1024*1024, 16, 16)
-        // on a 16-bit single-sample RAW. Keeps typical compressed JPEG XL tiles well under Adobe's 1 MiB
+        // on a 16-bit single-sample RAW. Keeps typical compressed JXL tiles well under Adobe's 1 MiB
         // multi-threaded tile decode limit (dng_read_image.cpp requires maxTileByteCount <= 1024*1024).
         uint32_t tw = opt->tile_width, tl = opt->tile_length;
         if (tw == 0 && tl == 0) {
@@ -573,10 +581,10 @@ struct NormalizedWriteOpts {
             set_err("row_interleave/col_interleave out of range (1..65535)");
             return RAWJXL_ERR_INVALID_ARG;
         }
-        // JPEG XL group width / DNG interleave sanity: non-power-of-two factors also work with our general mapper.
+        // JXL group width / DNG interleave sanity: non-power-of-two factors also work with our general mapper.
         out->bps_tag = opt->bits_per_sample_tag ? opt->bits_per_sample_tag : 16;
         if (out->bps_tag < 8 || out->bps_tag > 16) {
-            set_err("bits_per_sample_tag must be 8..16 for JPEG XL DNG");
+            set_err("bits_per_sample_tag must be 8..16 for JXL DNG");
             return RAWJXL_ERR_INVALID_ARG;
         }
         out->photometric = opt->photometric ? opt->photometric : PHOTO_CFA;
@@ -591,7 +599,7 @@ struct NormalizedWriteOpts {
             case 52553:  // GainMap
                 break;
             default:
-                set_err("photometric not allowed for JPEG XL per Adobe DNG SDK (use 1, 2, 32803, 34892, 51177, 52527, 52553, or 4)");
+                set_err("photometric not allowed for JXL per Adobe DNG SDK (use 1, 2, 32803, 34892, 51177, 52527, 52553, or 4)");
                 return RAWJXL_ERR_INVALID_ARG;
         }
         // Pixel-less IFD0 is invalid per DNG 1.7.1 / Adobe dng_ifd::IsValidDNG, so without an IFD0 image blob
@@ -672,7 +680,8 @@ bool prepare_preview_ifd_entries(PlannedIfd* ifd, const rawjxl_image_blob& b, bo
 // Core streaming write implementation (used by fd, buffer, repack, and public custom sink entry point).
 int32_t dng_write_impl(const rawjxl_dng_write_options* opt,
                        const uint16_t* pixels, size_t stride_pixels,
-                       rawjxl_sink sink) {
+                       rawjxl_sink sink,
+                       bool is_fp16 = false) {
     clear_err();
     NormalizedWriteOpts w;
     int32_t rc = NormalizedWriteOpts::from_c(opt, &w);
@@ -743,7 +752,7 @@ int32_t dng_write_impl(const rawjxl_dng_write_options* opt,
             if (!prepare_preview_ifd_entries(&ifds[0], ifd0_blob_copy, false)) return RAWJXL_ERR_INVALID_ARG;
         }
         ifds[0].add(TAG_DNG_VERSION, RAWJXL_TT_BYTE, std::vector<uint8_t>{1, 7, 1, 0}, 4);
-        std::vector<uint8_t> bver = (w.rif != 1 || w.cif != 1) ? std::vector<uint8_t>{1, 7, 1, 0} : std::vector<uint8_t>{1, 7, 0, 0};
+        std::vector<uint8_t> bver = (is_fp16 || w.rif != 1 || w.cif != 1) ? std::vector<uint8_t>{1, 7, 1, 0} : std::vector<uint8_t>{1, 7, 0, 0};
         ifds[0].add(TAG_DNG_BACKWARD_VERSION, RAWJXL_TT_BYTE, bver, 4);
 
         ifds.push_back(PlannedIfd{});
@@ -752,7 +761,7 @@ int32_t dng_write_impl(const rawjxl_dng_write_options* opt,
     } else {
         // RAW is IFD0. Optional ifd0_image is placed into a preview SubIFD per header documentation.
         ifds[0].add(TAG_DNG_VERSION, RAWJXL_TT_BYTE, std::vector<uint8_t>{1, 7, 1, 0}, 4);
-        std::vector<uint8_t> bver = (w.rif != 1 || w.cif != 1) ? std::vector<uint8_t>{1, 7, 1, 0} : std::vector<uint8_t>{1, 7, 0, 0};
+        std::vector<uint8_t> bver = (is_fp16 || w.rif != 1 || w.cif != 1) ? std::vector<uint8_t>{1, 7, 1, 0} : std::vector<uint8_t>{1, 7, 0, 0};
         ifds[0].add(TAG_DNG_BACKWARD_VERSION, RAWJXL_TT_BYTE, bver, 4);
         raw_ifd_index = 0;
     }
@@ -803,7 +812,7 @@ int32_t dng_write_impl(const rawjxl_dng_write_options* opt,
         if (w.rif != 1) tmp.add_u16(TAG_ROW_INTERLEAVE, static_cast<uint16_t>(w.rif));
         if (w.cif != 1) tmp.add_u16(TAG_COL_INTERLEAVE, static_cast<uint16_t>(w.cif));
 
-        // JXLDistance=0.0 (FLOAT 11) explicitly marks lossless JPEG XL to Adobe (default is -1.0f when absent).
+        // JXLDistance=0.0 (FLOAT 11) explicitly marks lossless JXL to Adobe (default is -1.0f when absent).
         tmp.add(TAG_JXL_DISTANCE, RAWJXL_TT_FLOAT, bytes_u32(0), 1);
         if (w.include_jxl_meta_tags) {
             uint32_t eff = (w.effort <= 0) ? 1 : (w.effort == 1 ? 3 : (w.effort == 2 ? 5 : (w.effort == 3 ? 7 : 9)));
@@ -811,6 +820,15 @@ int32_t dng_write_impl(const rawjxl_dng_write_options* opt,
         }
 
         tmp.merge_tags(raw_extra);  // sanitized (writer-owned tags excluded), sorted & deduped
+
+        if (is_fp16) {
+            // DNG 1.7.1 floating-point JXL CFA requires BitsPerSample=16, SampleFormat=3 (IEEE float),
+            // and WhiteLevel=1 for [0.0, 1.0] normalized samples (overriding source WhiteLevel=65535).
+            tmp.add_u16(TAG_BITS_PER_SAMPLE, 16);
+            tmp.add_u16(TAG_SAMPLE_FORMAT, 3);
+            tmp.add_u32(TAG_WHITE_LEVEL, 1);
+            tmp.sort_and_dedup();
+        }
 
         // Move entries into target slot (preserving indices).
         if (w.raw_in_ifd0) {
@@ -848,6 +866,38 @@ int32_t dng_write_impl(const rawjxl_dng_write_options* opt,
 
     // IFD0 extra tags and private data & digest
     ifds[0].merge_tags(ifd0_extra);
+
+    if (is_fp16) {
+        // Ensure FP16 RAW tags are never overwritten by ifd0_extra when raw_in_ifd0 == true.
+        ifds[raw_ifd_index].add_u16(TAG_BITS_PER_SAMPLE, 16);
+        ifds[raw_ifd_index].add_u16(TAG_SAMPLE_FORMAT, 3);
+        ifds[raw_ifd_index].add_u32(TAG_WHITE_LEVEL, 1);
+        ifds[raw_ifd_index].sort_and_dedup();
+        // Refresh RawDataUniqueID so Adobe Camera Raw never reuses a uint16 preview/raw cache entry.
+        // Fast cryptographic derivation (<0.1ms vs ~350ms for single-threaded 100MB MD5): hashes dimensions,
+        // FP16 domain tag, existing RawDataUniqueID, recovery payload digest (which commits to full FP16 SHA-256),
+        // and 16 strided image rows.
+        uint8_t uid[16];
+        Md5Ctx uctx;
+        rawjxl_detail::md5_init(&uctx);
+        const char kFp16Domain[8] = {'R','A','W','F','P','1','6','!'};
+        rawjxl_detail::md5_update(&uctx, reinterpret_cast<const uint8_t*>(kFp16Domain), sizeof(kFp16Domain));
+        uint32_t dims[2] = {w.width, w.height};
+        rawjxl_detail::md5_update(&uctx, reinterpret_cast<const uint8_t*>(dims), sizeof(dims));
+        if (const PlannedEntry* prev_uid = ifds[0].find(TAG_RAW_DATA_UNIQUE_ID)) {
+            if (!prev_uid->val.empty()) rawjxl_detail::md5_update(&uctx, prev_uid->val.data(), prev_uid->val.size());
+        }
+        if (opt->private_data && opt->private_data_size >= 32) {
+            rawjxl_detail::md5_update(&uctx, opt->private_data + (opt->private_data_size - 32), 32);
+        }
+        const uint32_t row_step = std::max(1u, w.height / 16u);
+        for (uint32_t y = 0; y < w.height; y += row_step) {
+            rawjxl_detail::md5_update(&uctx, reinterpret_cast<const uint8_t*>(src_pixels + size_t(y) * src_stride),
+                                      size_t(w.width) * sizeof(uint16_t));
+        }
+        rawjxl_detail::md5_final(&uctx, uid);
+        ifds[0].add(TAG_RAW_DATA_UNIQUE_ID, RAWJXL_TT_BYTE, std::vector<uint8_t>(uid, uid + 16), 16);
+    }
 
     if (opt->private_data && opt->private_data_size > 0) {
         std::vector<uint8_t> pv;
@@ -981,10 +1031,15 @@ int32_t dng_write_impl(const rawjxl_dng_write_options* opt,
 
             uint8_t* jxl_bytes = nullptr;
             size_t jxl_size = 0;
-            int erc = jxl_max_encode_u16_gray_ex(
-                tbuf.data(), static_cast<int>(w.tile_width), static_cast<int>(w.tile_length),
-                w.max_leaves, w.group_shift, /*use_metal=*/0, w.effort,
-                /*cfa_interleave=*/0, &jxl_bytes, &jxl_size);
+            int erc = is_fp16
+                ? jxl_max_encode_fp16_gray_ex(
+                      tbuf.data(), static_cast<int>(w.tile_width), static_cast<int>(w.tile_length),
+                      w.max_leaves, w.group_shift, /*use_metal=*/0, w.effort,
+                      /*cfa_interleave=*/0, &jxl_bytes, &jxl_size)
+                : jxl_max_encode_u16_gray_ex(
+                      tbuf.data(), static_cast<int>(w.tile_width), static_cast<int>(w.tile_length),
+                      w.max_leaves, w.group_shift, /*use_metal=*/0, w.effort,
+                      /*cfa_interleave=*/0, &jxl_bytes, &jxl_size);
             if (erc != 0 || !jxl_bytes || jxl_size == 0) {
                 if (jxl_bytes) jxl_max_free(jxl_bytes);
                 tile_err[k] = (erc != 0) ? erc : -1;
@@ -1180,6 +1235,24 @@ int32_t rawjxl_dng_write_fd(const rawjxl_dng_write_options* opt,
     return RAWJXL_OK;
 }
 
+int32_t rawjxl_dng_write_fp16_fd(const rawjxl_dng_write_options* opt,
+                                 const uint16_t* fp16_bits, size_t stride_pixels, int out_fd) {
+    if (out_fd < 0) {
+        set_err("invalid out_fd");
+        return RAWJXL_ERR_INVALID_ARG;
+    }
+    FdSinkCtx ctx{out_fd, 0};
+    rawjxl_sink sink{&ctx, fd_sink_track_cb};
+    int32_t rc = dng_write_impl(opt, fp16_bits, stride_pixels, sink, /*is_fp16=*/true);
+    if (rc != RAWJXL_OK) return rc;
+    if (::ftruncate(out_fd, static_cast<off_t>(ctx.max_end)) != 0) {
+        set_err("ftruncate failed on out_fd");
+        return RAWJXL_ERR_IO;
+    }
+    clear_err();
+    return RAWJXL_OK;
+}
+
 int32_t rawjxl_dng_write_buffer(const rawjxl_dng_write_options* opt,
                                 const uint16_t* pixels, size_t stride_pixels,
                                 uint8_t** out_data, size_t* out_size) {
@@ -1238,6 +1311,7 @@ int32_t rawjxl_dng_inspect_fd(int fd, rawjxl_dng_info* info) {
     info->has_private_data = ifd0.find(50740) ? 1 : 0;
     info->has_new_raw_digest = ifd0.find(51111) ? 1 : 0;
     info->has_linearization_table = raw_ifd.find(50712) ? 1 : 0;
+    info->sample_format = static_cast<uint32_t>(tf.entry_u32_scalar(raw_ifd, 339, 1));
     clear_err();
     return RAWJXL_OK;
 }
@@ -1266,7 +1340,7 @@ int32_t rawjxl_dng_read_raw_u16_fd(int fd, uint16_t** out_pixels, uint32_t* out_
     uint32_t comp = static_cast<uint32_t>(tf.entry_u32_scalar(raw_ifd, 259, 1));
     if (comp != 1 && comp != 7) {
         set_err("unsupported RAW compression for built-in decoder (supported: 1 uncompressed, 7 LJPEG-92); got " + std::to_string(comp));
-        return comp == 52546 ? RAWJXL_ERR_UNSUPPORTED : RAWJXL_ERR_UNSUPPORTED;
+        return RAWJXL_ERR_UNSUPPORTED;
     }
     std::vector<uint16_t> logical;
     if (!rawjxl_detail::decode_raw_ifd_u16(tf, raw_ifd, w, h, &logical)) {
@@ -1282,6 +1356,170 @@ int32_t rawjxl_dng_read_raw_u16_fd(int fd, uint16_t** out_pixels, uint32_t* out_
     *out_pixels = mem;
     *out_w = w;
     *out_h = h;
+    clear_err();
+    return RAWJXL_OK;
+}
+
+int32_t rawjxl_dng_read_raw_any_fd(int fd, uint16_t** out_pixels, uint32_t* out_w, uint32_t* out_h,
+                                   uint32_t* out_sample_format) {
+    clear_err();
+    if (out_pixels) *out_pixels = nullptr;
+    if (out_sample_format) *out_sample_format = 1;
+    if (fd < 0 || !out_pixels || !out_w || !out_h) {
+        set_err("invalid arguments to rawjxl_dng_read_raw_any_fd");
+        return RAWJXL_ERR_INVALID_ARG;
+    }
+    rawjxl_detail::FdPosReader reader(fd);
+    TiffFile tf(reader);
+    if (!tf.ok()) {
+        set_err("not a valid TIFF/DNG file");
+        return RAWJXL_ERR_FORMAT;
+    }
+    TiffIfd raw_ifd, ifd0;
+    bool is_ifd0 = false, is_sub = false;
+    if (!rawjxl_detail::find_raw_ifd(tf, &raw_ifd, &ifd0, &is_ifd0, &is_sub)) {
+        set_err("RAW IFD not found");
+        return RAWJXL_ERR_FORMAT;
+    }
+    uint32_t w = static_cast<uint32_t>(tf.entry_u32_scalar(raw_ifd, 256, 0));
+    uint32_t h = static_cast<uint32_t>(tf.entry_u32_scalar(raw_ifd, 257, 0));
+    uint32_t comp = static_cast<uint32_t>(tf.entry_u32_scalar(raw_ifd, 259, 1));
+    uint32_t sf = static_cast<uint32_t>(tf.entry_u32_scalar(raw_ifd, 339, 1));
+    if (w == 0 || h == 0 || uint64_t(w) * h > (1ull << 26)) {
+        set_err("RAW dimensions out of range");
+        return RAWJXL_ERR_FORMAT;
+    }
+
+    if (comp == 1 || comp == 7) {
+        if (sf != 1) {
+            set_err("unsupported SampleFormat for non-JXL RAW: " + std::to_string(sf));
+            return RAWJXL_ERR_UNSUPPORTED;
+        }
+        std::vector<uint16_t> logical;
+        if (!rawjxl_detail::decode_raw_ifd_u16(tf, raw_ifd, w, h, &logical)) {
+            set_err("failed to decode RAW IFD pixels");
+            return RAWJXL_ERR_FORMAT;
+        }
+        uint16_t* mem = static_cast<uint16_t*>(std::malloc(logical.size() * sizeof(uint16_t)));
+        if (!mem) { set_err("malloc failed"); return RAWJXL_ERR_NOMEM; }
+        std::memcpy(mem, logical.data(), logical.size() * sizeof(uint16_t));
+        *out_pixels = mem;
+        *out_w = w;
+        *out_h = h;
+        if (out_sample_format) *out_sample_format = 1;
+        clear_err();
+        return RAWJXL_OK;
+    }
+
+    if (comp != COMP_JXL) {
+        set_err("unsupported RAW compression: " + std::to_string(comp));
+        return RAWJXL_ERR_UNSUPPORTED;
+    }
+    const bool is_fp16 = (sf == 3);
+    if (sf != 1 && sf != 3) {
+        set_err("unsupported JXL RAW SampleFormat: " + std::to_string(sf));
+        return RAWJXL_ERR_UNSUPPORTED;
+    }
+
+    uint32_t rif = static_cast<uint32_t>(tf.entry_u32_scalar(raw_ifd, 50975, 1));
+    uint32_t cif = static_cast<uint32_t>(tf.entry_u32_scalar(raw_ifd, 52547, 1));
+    if (rif == 0) rif = 1;
+    if (cif == 0) cif = 1;
+
+    std::vector<uint16_t> stored(size_t(w) * h, 0);
+    const TiffEntry* to_e = raw_ifd.find(324);
+    const TiffEntry* tb_e = raw_ifd.find(325);
+    if (to_e && tb_e) {
+        uint32_t tw = static_cast<uint32_t>(tf.entry_u32_scalar(raw_ifd, 322, 0));
+        uint32_t tl = static_cast<uint32_t>(tf.entry_u32_scalar(raw_ifd, 323, 0));
+        if (tw == 0 || tl == 0) { set_err("invalid JXL tile dimensions"); return RAWJXL_ERR_FORMAT; }
+        std::vector<uint64_t> offs, cnts;
+        if (!tf.entry_values_u64(*to_e, &offs) || !tf.entry_values_u64(*tb_e, &cnts) || offs.size() != cnts.size()) {
+            set_err("failed to read JXL TileOffsets/TileByteCounts");
+            return RAWJXL_ERR_FORMAT;
+        }
+        uint32_t tx_n = (w + tw - 1) / tw;
+        uint32_t ty_n = (h + tl - 1) / tl;
+        if (offs.size() < size_t(tx_n) * ty_n) {
+            set_err("JXL tile count mismatch");
+            return RAWJXL_ERR_FORMAT;
+        }
+        std::vector<std::vector<uint8_t>> raw_tiles(size_t(tx_n) * ty_n);
+        for (size_t ti = 0; ti < raw_tiles.size(); ++ti) {
+            if (cnts[ti] == 0 || cnts[ti] > (256ull << 20)) { set_err("invalid JXL tile byte count"); return RAWJXL_ERR_FORMAT; }
+            raw_tiles[ti].resize(static_cast<size_t>(cnts[ti]));
+            if (!reader.read_at(offs[ti], raw_tiles[ti].data(), raw_tiles[ti].size())) {
+                set_err("failed to read JXL tile bytes");
+                return RAWJXL_ERR_IO;
+            }
+        }
+        std::vector<int> dec_ok(raw_tiles.size(), 1);
+        rawjxl_detail::ScopedParallelScope dec_scope;
+        rawjxl_detail::parallel_for(static_cast<int>(raw_tiles.size()), [&](int idx) {
+            std::vector<uint16_t> tpx;
+            std::string derr;
+            if (!rawjxl_detail::decode_jxl_gray_16(raw_tiles[idx].data(), raw_tiles[idx].size(),
+                                                   is_fp16, tw, tl, &tpx, &derr)) {
+                dec_ok[idx] = 0;
+                return;
+            }
+            uint32_t ty = static_cast<uint32_t>(idx) / tx_n;
+            uint32_t tx = static_cast<uint32_t>(idx) % tx_n;
+            uint32_t y0 = ty * tl, x0 = tx * tw;
+            uint32_t copy_h = std::min(tl, h - y0);
+            uint32_t copy_w = std::min(tw, w - x0);
+            for (uint32_t r = 0; r < copy_h; ++r) {
+                std::memcpy(stored.data() + size_t(y0 + r) * w + x0,
+                            tpx.data() + size_t(r) * tw,
+                            size_t(copy_w) * sizeof(uint16_t));
+            }
+        });
+        for (int ok : dec_ok) {
+            if (!ok) { set_err("JXL tile decode failed"); return RAWJXL_ERR_FORMAT; }
+        }
+    } else {
+        // Single-strip JXL
+        const TiffEntry* so_e = raw_ifd.find(273);
+        const TiffEntry* sb_e = raw_ifd.find(279);
+        if (!so_e || !sb_e) { set_err("missing JXL tile/strip offsets"); return RAWJXL_ERR_FORMAT; }
+        std::vector<uint64_t> offs, cnts;
+        if (!tf.entry_values_u64(*so_e, &offs) || !tf.entry_values_u64(*sb_e, &cnts) || offs.empty() || cnts.empty()) {
+            set_err("invalid JXL strip offsets");
+            return RAWJXL_ERR_FORMAT;
+        }
+        std::vector<uint8_t> buf(static_cast<size_t>(cnts[0]));
+        if (!reader.read_at(offs[0], buf.data(), buf.size())) { set_err("failed to read JXL strip"); return RAWJXL_ERR_IO; }
+        std::string derr;
+        if (!rawjxl_detail::decode_jxl_gray_16(buf.data(), buf.size(), is_fp16, w, h, &stored, &derr)) {
+            set_err("JXL strip decode failed: " + derr);
+            return RAWJXL_ERR_FORMAT;
+        }
+    }
+
+    // Undo RIF/CIF interleaving back to logical Bayer order if needed.
+    std::vector<uint16_t> logical(size_t(w) * h);
+    if (rif == 1 && cif == 1) {
+        logical.swap(stored);
+    } else {
+        InterleaveMapper mapper;
+        mapper.build(w, h, rif, cif);
+        for (uint32_t sy = 0; sy < h; ++sy) {
+            uint32_t ly = mapper.sy_to_ly[sy];
+            const uint16_t* srow = stored.data() + size_t(sy) * w;
+            uint16_t* lrow = logical.data() + size_t(ly) * w;
+            for (uint32_t sx = 0; sx < w; ++sx) {
+                lrow[mapper.sx_to_lx[sx]] = srow[sx];
+            }
+        }
+    }
+
+    uint16_t* mem = static_cast<uint16_t*>(std::malloc(logical.size() * sizeof(uint16_t)));
+    if (!mem) { set_err("malloc failed"); return RAWJXL_ERR_NOMEM; }
+    std::memcpy(mem, logical.data(), logical.size() * sizeof(uint16_t));
+    *out_pixels = mem;
+    *out_w = w;
+    *out_h = h;
+    if (out_sample_format) *out_sample_format = sf;
     clear_err();
     return RAWJXL_OK;
 }
@@ -1351,7 +1589,7 @@ bool extract_preview_from_ifd(const TiffFile& tf, const TiffIfd& ifd, uint32_t s
         if (!off_e || !cnt_e) return false;
         tw = tf.entry_u32_scalar(ifd, 322, static_cast<uint32_t>(w));
         th = tf.entry_u32_scalar(ifd, 323, static_cast<uint32_t>(h));
-        // For tiled JPEG XL or tiled uncompressed previews we only support single tile here (typical embedded previews).
+        // For tiled JXL or tiled uncompressed previews we only support single tile here (typical embedded previews).
         if (off_e->count != 1 || cnt_e->count != 1) return false;
     }
 
@@ -1980,7 +2218,9 @@ bool oppo_contains_rmax_payload(const uint8_t* b, size_t n) {
     if (!b || !n) return false;
     size_t lim = n < 256 ? n : 256;
     for (size_t i = 0; i + 8 <= lim; ++i) {
-        if (std::memcmp(b + i, "RMAXBAY1", 8) == 0 || std::memcmp(b + i, "RMAXBAY2", 8) == 0) return true;
+        if (std::memcmp(b + i, "RMAXBAY1", 8) == 0 ||
+            std::memcmp(b + i, "RMAXBAY2", 8) == 0 ||
+            std::memcmp(b + i, "RMAXFP16", 8) == 0) return true;
     }
     return false;
 }
@@ -2060,11 +2300,11 @@ int32_t rawjxl_oppo_dng_denoise_fd(int in_fd, int out_fd,
 
     if (oppo_contains_rmax_payload(existing_priv.data(), existing_priv.size())) {
         if (dinfo.compression == 52546) {
-            // Already a JPEG XL DNG carrying RMAX payload: byte-exact passthrough copy without re-decoding
-            // or re-denoising. Preserves all IFDs, previews, JPEG XL codestreams and tag 50740 verbatim.
+            // Already a JXL DNG carrying RMAX payload: byte-exact passthrough copy without re-decoding
+            // or re-denoising. Preserves all IFDs, previews, JXL codestreams and tag 50740 verbatim.
             struct stat st_in {};
             if (fstat(in_fd, &st_in) != 0 || st_in.st_size <= 0) {
-                set_err("rawjxl_oppo_dng_denoise_fd: cannot stat input size for JPEG XL passthrough");
+                set_err("rawjxl_oppo_dng_denoise_fd: cannot stat input size for JXL passthrough");
                 return RAWJXL_ERR_IO;
             }
             const off_t in_size = st_in.st_size;
@@ -2086,7 +2326,7 @@ int32_t rawjxl_oppo_dng_denoise_fd(int in_fd, int out_fd,
             }
             if (rc == RAWJXL_OK && ::ftruncate(out_fd, in_size) != 0) rc = RAWJXL_ERR_IO;
             if (rc != RAWJXL_OK) {
-                set_err("rawjxl_oppo_dng_denoise_fd: JPEG XL passthrough write failed");
+                set_err("rawjxl_oppo_dng_denoise_fd: JXL passthrough write failed");
                 return rc;
             }
             if (info) {

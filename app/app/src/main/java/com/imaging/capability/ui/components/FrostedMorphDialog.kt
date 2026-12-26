@@ -127,6 +127,7 @@ internal fun FrostedMorphDialogOverlay(
     backdropScaleProvider: (() -> Float)? = null,
     backdropBlurProgressProvider: (() -> Float)? = null,
     onOpenProgress: (Float) -> Unit,
+    onBlurProgress: (Float) -> Unit = {},
     onClosed: () -> Unit,
 ) {
     val colors = LocalCouiColors.current
@@ -138,6 +139,7 @@ internal fun FrostedMorphDialogOverlay(
 
     val latestClosed by rememberUpdatedState(onClosed)
     val latestOnOpenProgress by rememberUpdatedState(onOpenProgress)
+    val latestOnBlurProgress by rememberUpdatedState(onBlurProgress)
     val latestSourceHidden by rememberUpdatedState(spec.onSourceHiddenChanged)
 
     val hostBounds = remember(spec.id) { Rect() }
@@ -197,6 +199,7 @@ internal fun FrostedMorphDialogOverlay(
             render = { f ->
                 frame.value = f
                 latestOnOpenProgress(f.open)
+                latestOnBlurProgress(f.blur)
                 // Keep the underlying list card hidden throughout the entire open/close flight;
                 // it is revealed atomically inside settled(false) on the exact same Compose
                 // snapshot transaction that unmounts this overlay -> ZERO 1-frame exit flash!
@@ -221,6 +224,7 @@ internal fun FrostedMorphDialogOverlay(
         if (targetRect.isEmpty) {
             updateSourceHidden(false)
             latestOnOpenProgress(0f)
+            latestOnBlurProgress(0f)
             latestClosed()
         } else {
             motion.settle(sourceFrame())
@@ -247,6 +251,7 @@ internal fun FrostedMorphDialogOverlay(
             backBridge.cancel = {}
             backBridge.commit = {}
             latestOnOpenProgress(0f)
+            latestOnBlurProgress(0f)
         }
     }
 
@@ -298,7 +303,7 @@ internal fun FrostedMorphDialogOverlay(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .graphicsLayer { alpha = frame.value?.open ?: 0f }
+                .graphicsLayer { alpha = frame.value?.blur ?: 0f }
                 .background(scrimColor)
                 .pointerInput(spec.id, spec.dismissOnOutsideTap) {
                     detectTapGestures { offset ->

@@ -20,6 +20,7 @@ set(RAWJXL_SOURCES
     ${CORE_DIR}/src/rawjxl_ljpeg.cpp
     ${CORE_DIR}/src/rawjxl_oppo.cpp
     ${CORE_DIR}/src/rawjxl_dng.cpp
+    ${CORE_DIR}/src/rawjxl_jxl_fp16.cpp
     ${CORE_DIR}/src/vendor/jxl_max_enc.cpp
     ${CORE_DIR}/src/rawjxl_jt.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/rawjxl_ext_jni.cpp

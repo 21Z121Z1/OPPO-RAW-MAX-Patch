@@ -74,6 +74,108 @@ class LiquidMorphAndBlurTest {
     }
 
     @Test
+    fun perSurfaceBlurChannelIsContinuousAcrossPredictiveBackAndInterruptions() {
+        val source = SurfaceFrame(154f, 2944f, 196f, 196f, 98f, 0f)
+        val expanded = SurfaceFrame(720f, 1549f, 1356f, 2408f, 112f, 1f)
+
+        // 1. Mid-open predictive-back grab: zero cliff at p=1e-5 even with synthetic dx.
+        val openPath = com.imaging.capability.ui.components.SurfacePath(source, expanded, FloatArray(6), 3.5f, 1440f, 3168f)
+        val midOpen = openPath.sample(0.35f)
+        assertEquals("Normal open keeps blur == open", midOpen.open, midOpen.blur, 1e-5f)
+        val grabStart = com.imaging.capability.ui.components.previewFrame(midOpen, 1e-5f, 220f, 40f, false, 1440f, 3168f, 3.5f)
+        assertEquals("Zero cliff on predictive-back start", midOpen.blur, grabStart.blur, 1e-4f)
+
+        // 2. Full predictive-back pull sharpens blur monotonically from 1.0 down to ~0.36.
+        var prevDragBlur = 1f
+        for (i in 1..25) {
+            val p = i / 25f
+            val f = com.imaging.capability.ui.components.previewFrame(expanded, p, 520f * p, 60f * p, false, 1440f, 3168f, 3.5f)
+            assertTrue("Blur must monotonically sharpen on back drag at p=$p", f.blur <= prevDragBlur + 1e-6f)
+            prevDragBlur = f.blur
+        }
+        assertEquals("Full predictive-back pull settles at 0.36x blur", 0.36f, prevDragBlur, 0.01f)
+
+        // 3. Predictive-back commit decays strictly monotonically from ~0.36 -> 0 (even with positive release velocity).
+        val dragged = com.imaging.capability.ui.components.previewFrame(expanded, 0.9f, 480f, 40f, false, 1440f, 3168f, 3.5f)
+        val commitPath = com.imaging.capability.ui.components.SurfacePath(
+            from = dragged,
+            to = source,
+            velocity = FloatArray(6),
+            density = 3.5f,
+            screenWidth = 1440f,
+            screenHeight = 3168f,
+            blurVelocity = +1.8f, // adversarial slight rebound velocity right before lift
+        )
+        var prevCloseBlur = dragged.blur
+        for (i in 0..50) {
+            val cur = commitPath.sample(i / 50f).blur
+            assertTrue("Commit close must NEVER swell upward (step $i: $prevCloseBlur -> $cur)", cur <= prevCloseBlur + 1e-5f)
+            prevCloseBlur = cur
+        }
+        assertEquals("Commit close lands cleanly at 0", 0f, commitPath.sample(1f).blur, 1e-6f)
+
+        // 4. Mid-close reopen interruption: smoothly climbs from mid-close blur all the way back to 1.0f!
+        val midClosePose = commitPath.sample(0.35f)
+        val midCloseBlurVel = commitPath.blurVelocityAt(0.35f)
+        val reopenPath = com.imaging.capability.ui.components.SurfacePath(
+            from = midClosePose,
+            to = expanded,
+            velocity = commitPath.velocityAt(0.35f),
+            density = 3.5f,
+            screenWidth = 1440f,
+            screenHeight = 3168f,
+            blurVelocity = midCloseBlurVel,
+        )
+        assertEquals("Zero jump on reopen start", midClosePose.blur, reopenPath.sample(0f).blur, 1e-5f)
+        assertEquals("Reopen reaches full 1.0 blur (never stuck at 0.36)", 1f, reopenPath.sample(1f).blur, 1e-5f)
+        assertTrue("Reopen midpoint rises above 0.5", reopenPath.sample(0.45f).blur > 0.5f)
+
+        // 5. Predictive-back cancel interrupted by tap-close: zero jump at handoff & monotonic decay to 0.
+        val cancelPath = com.imaging.capability.ui.components.SurfacePath(
+            from = dragged,
+            to = expanded,
+            velocity = FloatArray(6),
+            density = 3.5f,
+            screenWidth = 1440f,
+            screenHeight = 3168f,
+            blurVelocity = -0.5f,
+        )
+        val midCancelPose = cancelPath.sample(0.25f)
+        val midCancelVel = cancelPath.blurVelocityAt(0.25f)
+        assertTrue("Cancel rebound is actively rising", midCancelVel > 0.5f)
+        val interruptedClose = com.imaging.capability.ui.components.SurfacePath(
+            from = midCancelPose,
+            to = source,
+            velocity = cancelPath.velocityAt(0.25f),
+            density = 3.5f,
+            screenWidth = 1440f,
+            screenHeight = 3168f,
+            blurVelocity = midCancelVel,
+        )
+        assertEquals("Zero jump at cancel->close interrupt", midCancelPose.blur, interruptedClose.sample(0f).blur, 1e-5f)
+        var prevInt = midCancelPose.blur
+        for (i in 1..40) {
+            val cur = interruptedClose.sample(i / 40f).blur
+            assertTrue("Cancel->close interrupt must not swell upward ($prevInt -> $cur)", cur <= prevInt + 1e-5f)
+            prevInt = cur
+        }
+        assertEquals(0f, interruptedClose.sample(1f).blur, 1e-6f)
+
+        // 6. Cross-overlay interruption: A closing from predictive back while B opens stays C0-continuous via maxOf.
+        var prevCombined = commitPath.sample(0f).blur
+        for (i in 1..50) {
+            val t = i / 50f
+            val blurA = commitPath.sample(t).blur
+            val blurB = openPath.sample(t).blur
+            val combined = maxOf(blurA, blurB)
+            assertTrue("Cross-overlay maxOf stays continuous (delta=${kotlin.math.abs(combined - prevCombined)})",
+                kotlin.math.abs(combined - prevCombined) < 0.12f)
+            prevCombined = combined
+        }
+        assertEquals("Cross-overlay ends at full 1.0 blur for B", 1f, prevCombined, 1e-5f)
+    }
+
+    @Test
     fun liquidMetaballSolveNeverThrowsOnDeepOverlapOrDegenerateCollapsePoses() {
         val solve = LiquidBridgeSolve()
         // Exact crash pose captured on Find X9 Ultra during Photo Picker predictive-back commit:

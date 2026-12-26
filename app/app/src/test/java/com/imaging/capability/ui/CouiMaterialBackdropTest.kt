@@ -103,7 +103,107 @@ class CouiMaterialBackdropTest {
         assertTrue(COUI_DUAL_EDGE_PROGRESSIVE_BLUR_AGSL.contains("uniform shader uContent"))
         assertTrue(COUI_DUAL_EDGE_PROGRESSIVE_BLUR_AGSL.contains("uniform float uTopBandH"))
         assertTrue(COUI_DUAL_EDGE_PROGRESSIVE_BLUR_AGSL.contains("uniform float uBotBandH"))
+        assertTrue(COUI_METABALL_BRIDGE_AGSL.contains("uniform float2 uGyroTilt"))
+        assertTrue(COUI_METABALL_BRIDGE_AGSL.contains("uniform float uGyroEnergy"))
         assertTrue(COUI_BEVEL_RIM_AGSL.contains("uniform float uWidthPx"))
+        assertTrue(COUI_BEVEL_RIM_AGSL.contains("uniform float2 uGyroTilt"))
+        assertTrue(COUI_BEVEL_RIM_AGSL.contains("uniform float uGyroEnergy"))
         assertTrue(COUI_BEVEL_RIM_AGSL.contains("dither"))
+    }
+
+    @Test
+    fun gyroPhysicsSuppressesDeadzoneSweepsOnTiltAndSettlesToZeroIdle() {
+        val physics = com.imaging.capability.ui.material.LiquidGlassGyroPhysics()
+        assertTrue("Fresh physics must start settled", physics.isSettled)
+
+        // 1. Initial upright portrait pose locks 1:1 to straight overhead light (0, -0.707).
+        assertTrue(physics.onWorldUpSample(0f, 0.707f, 0.707f))
+        for (i in 0 until 60) {
+            physics.stepFrame(0.016f)
+        }
+        assertTrue("Physics must settle quickly once hand is still (0 FPS idle)", physics.isSettled)
+        assertEquals(0f, physics.tiltX, 1e-3f)
+        assertEquals(-0.707f, physics.tiltY, 1e-2f)
+        assertEquals(1f, physics.energy, 1e-3f)
+
+        // 2. Sub-deadzone micro-jitter (< 0.45 deg) is ignored without waking redraws.
+        assertFalse(physics.onWorldUpSample(0.002f, 0.707f, 0.707f))
+        assertTrue("Sub-deadzone jitter must remain settled", physics.isSettled)
+
+        // 3. Tilting 30 deg right locks 1:1 to (-sin30, -cos30) and STAYS locked without drifting back!
+        val ux = -0.5f * 0.866f
+        val uy = 0.866f * 0.866f
+        val uz = 0.5f
+        assertTrue(physics.onWorldUpSample(ux, uy, uz))
+        for (i in 0 until 60) {
+            physics.stepFrame(0.016f)
+        }
+        assertTrue("Must settle at tilted angle (0 FPS idle while held still)", physics.isSettled)
+        assertEquals(ux, physics.tiltX, 1e-2f)
+        assertEquals(-uy, physics.tiltY, 1e-2f)
+        // Hold still for 5+ seconds: world-locked light must NEVER drift back to center.
+        for (i in 0 until 320) {
+            assertFalse("No wasted GPU frames while held still", physics.stepFrame(0.016f))
+        }
+        assertEquals(ux, physics.tiltX, 1e-2f)
+        assertEquals(-uy, physics.tiltY, 1e-2f)
+    }
+
+    @Test
+    fun gyroExtremeDiagonalAxisTiltStaysIsotropicAndGrazingBounded() {
+        val physics = com.imaging.capability.ui.material.LiquidGlassGyroPhysics()
+        // 45-degree diagonal tilt: top-left corner lifted straight toward ceiling -> (-0.707, -0.707).
+        assertTrue(physics.onWorldUpSample(0f, 0.707f, 0.707f))
+        var maxStepJump = 0f
+        var prevX = physics.tiltX
+        var prevY = physics.tiltY
+        for (i in 1..40) {
+            val t = i / 40f
+            val ux = -0.7071f * t
+            val uy = 0.7071f
+            val uz = 0.7071f * (1f - t)
+            physics.onWorldUpSample(ux, uy, uz)
+            physics.stepFrame(0.016f)
+            val jump = kotlin.math.hypot((physics.tiltX - prevX).toDouble(), (physics.tiltY - prevY).toDouble()).toFloat()
+            if (jump > maxStepJump) maxStepJump = jump
+            prevX = physics.tiltX
+            prevY = physics.tiltY
+            val mag = kotlin.math.hypot(physics.tiltX.toDouble(), physics.tiltY.toDouble()).toFloat()
+            assertTrue("Projected light must stay inside unit disk: $mag", mag <= 1.001f)
+        }
+        for (i in 0 until 40) physics.stepFrame(0.016f)
+        assertTrue("No single-frame jump during diagonal sweep (maxJump=$maxStepJump)", maxStepJump < 0.15f)
+        assertEquals(-0.7071f, physics.tiltX, 0.02f)
+        assertEquals(-0.7071f, physics.tiltY, 0.02f)
+
+        // Flat face-up on desk (world-up = +Z): in-plane projection smoothly collapses to (0, 0).
+        assertTrue(physics.onRotationVector(0f, 0f, 0f, 1f, android.view.Surface.ROTATION_0))
+        for (i in 0 until 60) physics.stepFrame(0.016f)
+        assertTrue("Flat on desk must settle cleanly", physics.isSettled)
+        assertEquals(0f, physics.tiltX, 0.01f)
+        assertEquals(0f, physics.tiltY, 0.01f)
+    }
+
+    @Test
+    fun gyroDisplayRotationRemappingPreservesNorm() {
+        val out = FloatArray(2)
+        val wx = 0.8f
+        val wy = -0.35f
+        val expectedNorm = kotlin.math.hypot(wx.toDouble(), wy.toDouble()).toFloat()
+        for (rot in intArrayOf(
+            android.view.Surface.ROTATION_0,
+            android.view.Surface.ROTATION_90,
+            android.view.Surface.ROTATION_180,
+            android.view.Surface.ROTATION_270,
+        )) {
+            com.imaging.capability.ui.material.LiquidGlassGyroPhysics.remapGyroForDisplayRotation(wx, wy, rot, out)
+            val norm = kotlin.math.hypot(out[0].toDouble(), out[1].toDouble()).toFloat()
+            assertEquals(expectedNorm, norm, 1e-5f)
+        }
+        com.imaging.capability.ui.material.LiquidGlassGyroPhysics.remapGyroForDisplayRotation(
+            wx, wy, android.view.Surface.ROTATION_90, out,
+        )
+        assertEquals(-wy, out[0], 1e-5f)
+        assertEquals(wx, out[1], 1e-5f)
     }
 }

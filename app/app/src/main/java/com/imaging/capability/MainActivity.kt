@@ -215,6 +215,12 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         applyHighRefreshRate()
+        com.imaging.capability.ui.material.LiquidGlassGyroLight.setAppForeground(true, this)
+    }
+
+    override fun onPause() {
+        com.imaging.capability.ui.material.LiquidGlassGyroLight.setAppForeground(false)
+        super.onPause()
     }
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
@@ -223,6 +229,7 @@ class MainActivity : ComponentActivity() {
         CouiFonts.refreshSystemFontWeight(this)
         applySystemChromeForTheme()
         applyHighRefreshRate()
+        com.imaging.capability.ui.material.LiquidGlassGyroLight.updateDisplayRotation(this)
     }
 
     /**

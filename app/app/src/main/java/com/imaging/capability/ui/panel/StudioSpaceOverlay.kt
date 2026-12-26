@@ -150,8 +150,11 @@ class StudioSpaceOverlay(
     /** Screen-coordinate rect of the center bottom-bar capsule for viscous metaball bridging. */
     var centerCapsuleRectProvider: (() -> Rect?)? = null
 
-    /** Live open progress [0..1] for driving the COUI dim scrim in StudioRoot. */
+    /** Live open progress [0..1] for tracking resting geometry guards in StudioRoot. */
     var onOpenProgressChanged: ((Float) -> Unit)? = null
+
+    /** Live optical blur & scrim progress [0..1] synchronized with predictive-back drag & interrupts. */
+    var onBlurProgressChanged: ((Float) -> Unit)? = null
 
     /** Live morph frame published to StudioRoot's CouiLocalGlassLayer (API 31+ local AGSL glass). */
     internal var onFrameChanged: ((SurfaceFrame?) -> Unit)? = null
@@ -726,6 +729,7 @@ class StudioSpaceOverlay(
         closing = false
         mode = MODE_NONE
         onOpenProgressChanged?.invoke(0f)
+        onBlurProgressChanged?.invoke(0f)
         onFrameChanged?.invoke(null)
         metaballBridgeView.clear()
         panelGlassView.clear()
@@ -748,6 +752,7 @@ class StudioSpaceOverlay(
                 motion.clearFrame()
                 sourceLandingAlpha = 1f
                 onOpenProgressChanged?.invoke(0f)
+                onBlurProgressChanged?.invoke(0f)
                 onFrameChanged?.invoke(null)
                 visibility = GONE
                 closing = false
@@ -894,8 +899,9 @@ class StudioSpaceOverlay(
             metaballBridgeView.clear()
         }
 
-        scrimView.alpha = f.open
+        scrimView.alpha = f.blur
         onOpenProgressChanged?.invoke(f.open)
+        onBlurProgressChanged?.invoke(f.blur)
 
         // Hand off to the real trigger using the complementary origin-error curve computed above.
         // Use INVISIBLE at alpha <= 0.005 so ColorOS OplusViewBackgroundRenderEffect never leaves
@@ -931,6 +937,7 @@ class StudioSpaceOverlay(
             mode = MODE_NONE
             closing = false
             onOpenProgressChanged?.invoke(0f)
+            onBlurProgressChanged?.invoke(0f)
             metaballBridgeView.clear()
             panelGlassView.clear()
             sourceAdhesionView.clear()
@@ -1382,11 +1389,11 @@ class StudioSpaceOverlay(
         addSwitchRow(restore, "保留还原数据", cfg.keepPrivateData,
             subtitle = "可逆去噪时保留数据，日后可还原原始噪点") { v -> onConfigTransform { it.copy(keepPrivateData = v) } }
         addSwitchRow(restore, "还原原始噪点", cfg.enableRestore,
-            subtitle = "仅用于已去噪 DNG，压缩前先恢复相机原始噪点") { v -> onConfigTransform { it.copy(enableRestore = v) } }
+            subtitle = "用于已去噪 DNG（含整数与 FP16 JPEG XL），压缩前先恢复相机原始噪点") { v -> onConfigTransform { it.copy(enableRestore = v) } }
         // The failure text in DngPipeline quotes these exact labels; the switch skips restoration, not compression.
         val skip = addSwitchRow(restore, "缺少还原数据时跳过", cfg.skipIfMissingPayload,
             subtitle = "开启后跳过还原并继续压缩；关闭时缺少数据将转换失败") { v -> onConfigTransform { it.copy(skipIfMissingPayload = v) } }
-        addNoteRow(restore, "相机直出 RAW 默认自动执行可逆去噪，无需开启「还原原始噪点」。")
+        addNoteRow(restore, "相机直出 RAW 默认自动识别噪声场并拟合跨机型 RGB 参数执行可逆去噪（默认 FP16 无损输出），无需开启「还原原始噪点」。")
         showRestoreOptions = { enabled ->
             val show = if (enabled) VISIBLE else GONE
             skip.visibility = show

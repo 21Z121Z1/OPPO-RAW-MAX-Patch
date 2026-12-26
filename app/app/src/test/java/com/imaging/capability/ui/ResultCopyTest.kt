@@ -20,13 +20,21 @@ class ResultCopyTest {
 
     @Test fun previewLabelKeepsUnknownValuesAndDefaultsSafely() {
         assertEquals("未来预览模式", previewModeDisplayLabel("未来预览模式"))
-        assertEquals("无损 JPEG XL 预览", previewModeDisplayLabel(null))
-        assertEquals("无损 JPEG XL 预览", previewModeDisplayLabel(""))
-        assertEquals("无损 JPEG XL 预览", previewModeDisplayLabel("  "))
+        assertEquals("保留原始 JPEG 预览", previewModeDisplayLabel(null))
+        assertEquals("保留原始 JPEG 预览", previewModeDisplayLabel(""))
+        assertEquals("保留原始 JPEG 预览", previewModeDisplayLabel("  "))
     }
 
     @Test fun restoreSuffixDescribesRestorationNotForwardDenoise() {
         assertEquals("", restoreResultSuffix(false))
         assertEquals(" · 已还原原始噪点", restoreResultSuffix(true))
+    }
+
+    @Test fun processConfigDefaultsToKeepOriginalPreview() {
+        val base = com.imaging.capability.data.ProcessConfig()
+        assertEquals(com.imaging.capability.data.PreviewMode.KEEP_ORIGINAL, base.previewMode)
+        assertEquals("keep", base.modeTag())
+        assertEquals("jxl", base.copy(previewMode = com.imaging.capability.data.PreviewMode.JXL_LOSSLESS).modeTag())
+        assertEquals("restored_keep", base.copy(enableRestore = true).modeTag())
     }
 }

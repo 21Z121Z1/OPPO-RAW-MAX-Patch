@@ -188,6 +188,7 @@ typedef struct rawjxl_dng_info {
     uint32_t has_private_data;    /* non-zero if IFD0 has DNGPrivateData (50740) */
     uint32_t has_new_raw_digest;  /* non-zero if IFD0 has NewRawImageDigest (51111) */
     uint32_t has_linearization_table;
+    uint32_t sample_format;       /* RAW IFD SampleFormat tag (1 = uint, 3 = IEEE float); 1 if absent */
 } rawjxl_dng_info;
 
 /* Extracted preview blob owned by the library (free via rawjxl_free_preview_blobs). */
@@ -233,6 +234,14 @@ RAWJXL_API int32_t rawjxl_dng_write_u16(const rawjxl_dng_write_options* opt,
 RAWJXL_API int32_t rawjxl_dng_write_fd(const rawjxl_dng_write_options* opt,
                                        const uint16_t* pixels, size_t stride_pixels, int out_fd);
 
+/* Write a DNG 1.7.1 file whose RAW IFD stores IEEE-754 binary16 (FP16) samples normalized to [0, 1]
+ * using lossless JPEG XL (Compression=52546, SampleFormat=3, BitsPerSample=16, WhiteLevel=1).
+ * `fp16_bits` holds width*height IEEE-754 binary16 bit patterns in logical Bayer order.
+ * Encoded natively by self-developed v7-fast JXL Modular FP16 encoder using `opt->effort` (0..4).
+ * Also calls ftruncate() on out_fd to final size. Does NOT close out_fd. */
+RAWJXL_API int32_t rawjxl_dng_write_fp16_fd(const rawjxl_dng_write_options* opt,
+                                            const uint16_t* fp16_bits, size_t stride_pixels, int out_fd);
+
 /* Memory-buffer variant (allocates output with malloc; free with rawjxl_free). */
 RAWJXL_API int32_t rawjxl_dng_write_buffer(const rawjxl_dng_write_options* opt,
                                            const uint16_t* pixels, size_t stride_pixels,
@@ -277,6 +286,12 @@ RAWJXL_API int32_t rawjxl_dng_inspect_fd(int fd, rawjxl_dng_info* info);
  * Output is malloc'd; free with rawjxl_free. */
 RAWJXL_API int32_t rawjxl_dng_read_raw_u16_fd(int fd, uint16_t** out_pixels, uint32_t* out_w, uint32_t* out_h);
 
+/* Decode RAW IFD of Compression=1, 7 (LJPEG-92), or 52546 (lossless JXL uint16 or FP16) into logical W*H 16-bit units.
+ * When SampleFormat==3 (FP16), `*out_sample_format` is set to 3 and `*out_pixels` holds IEEE-754 binary16 bit patterns;
+ * otherwise `*out_sample_format` is set to 1 and `*out_pixels` holds uint16 Bayer samples. Free with rawjxl_free. */
+RAWJXL_API int32_t rawjxl_dng_read_raw_any_fd(int fd, uint16_t** out_pixels, uint32_t* out_w, uint32_t* out_h,
+                                              uint32_t* out_sample_format);
+
 /* Read DNGPrivateData (tag 50740) from IFD0 into a malloc'd buffer (free with rawjxl_free). Returns RAWJXL_ERR_FORMAT if absent. */
 RAWJXL_API int32_t rawjxl_dng_read_private_fd(int fd, uint8_t** out_data, size_t* out_size);
 
@@ -305,6 +320,15 @@ RAWJXL_API int32_t rawjxl_oppo_restore_u16(const uint16_t* clean, uint16_t* out_
                                            uint32_t width, uint32_t height,
                                            const uint8_t* payload, size_t payload_size,
                                            char* out_sha256_hex);
+
+/* Bit-exact restore from IEEE-754 FP16 (binary16, normalized [0, 1]) Bayer + DNGPrivateData tag bytes.
+ * Supports both compact two-stage RMAXFP16 payloads (bucket refinement -> exact clean_u16 -> RMAXBAY2)
+ * and legacy RMAXBAY2 payloads (rounds fp16 * 65535.0f to uint16 then restores).
+ * Verifies SHA-256 of restored original Bayer against orig_sha inside payload. */
+RAWJXL_API int32_t rawjxl_oppo_restore_fp16(const uint16_t* fp16_bits, uint16_t* out_orig,
+                                            uint32_t width, uint32_t height,
+                                            const uint8_t* payload, size_t payload_size,
+                                            char* out_sha256_hex);
 
 
 /* -------------------------------------------------------------------------
@@ -372,6 +396,20 @@ RAWJXL_API int32_t rawjxl_oppo_denoise_u16(const uint16_t* orig, uint16_t* out_c
                                            const rawjxl_oppo_denoise_options* opt,
                                            uint8_t** out_payload, size_t* out_payload_size,
                                            rawjxl_oppo_denoise_info* info);
+
+/* High-quality FP16 forward reversible denoise:
+ * Runs cross-device auto noise-field & RGB fit; when profile denoise (mode==1) succeeds, computes sub-integer
+ * shadowFloat refinement (< 32 DN, bounded within clean +/- 0.49 DN), converts to IEEE-754 binary16 normalized [0, 1]
+ * into `out_pixels` (sets `*out_is_fp16 = 1`), and packs a compact two-stage RMAXFP16 recovery payload (exact bucket
+ * refinement + RMAXBAY2, verified bit-exact by rawjxl_oppo_restore_fp16).
+ * When mode==0 (passthrough) or mode==2 (field fallback), writes uint16 pixels into `out_pixels` (`*out_is_fp16 = 0`)
+ * with a standard RMAXBAY2 payload so passthrough frames incur zero FP16 size overhead. */
+RAWJXL_API int32_t rawjxl_oppo_denoise_fp16(const uint16_t* orig, uint16_t* out_pixels,
+                                            uint32_t width, uint32_t height,
+                                            const rawjxl_oppo_denoise_options* opt,
+                                            int32_t* out_is_fp16,
+                                            uint8_t** out_payload, size_t* out_payload_size,
+                                            rawjxl_oppo_denoise_info* info);
 
 typedef struct rawjxl_oppo_dng_options {
     uint32_t struct_size;
